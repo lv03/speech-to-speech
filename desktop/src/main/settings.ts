@@ -55,10 +55,6 @@ export interface DesktopSettings {
   memoryEnabled: boolean
   /** 允许把用户话语发往云端做事实抽取（记忆写入的必要条件） */
   memoryCloudConsent: boolean
-  /** 装有 voicemem 的独立解释器路径（默认空 = 记忆不可用） */
-  memorySidecarPython: string
-  /** 记忆 sidecar 入口脚本路径（默认空 = 记忆不可用） */
-  memorySidecarScript: string
   /** 记忆事实抽取用的 OpenAI 兼容端点（启用记忆时必填） */
   memoryExtractionBaseUrl: string
   /** 记忆事实抽取用的 chat 模型（空 = 后端默认） */
@@ -92,8 +88,6 @@ export const DEFAULT_SETTINGS: DesktopSettings = {
   knowledgePreheatEnabled: true,
   memoryEnabled: false,
   memoryCloudConsent: false,
-  memorySidecarPython: '',
-  memorySidecarScript: '',
   memoryExtractionBaseUrl: '',
   memoryExtractionModel: '',
   memoryMaxChars: 1200,
@@ -174,8 +168,7 @@ export class SettingsStore {
     if (typeof raw.knowledgePreheatEnabled === 'boolean') out.knowledgePreheatEnabled = raw.knowledgePreheatEnabled
     if (typeof raw.memoryEnabled === 'boolean') out.memoryEnabled = raw.memoryEnabled
     if (typeof raw.memoryCloudConsent === 'boolean') out.memoryCloudConsent = raw.memoryCloudConsent
-    if (typeof raw.memorySidecarPython === 'string') out.memorySidecarPython = raw.memorySidecarPython.trim()
-    if (typeof raw.memorySidecarScript === 'string') out.memorySidecarScript = raw.memorySidecarScript.trim()
+    // 源码集成后不再需要 sidecar 配置，旧配置会被自动忽略
     if (typeof raw.memoryExtractionBaseUrl === 'string') out.memoryExtractionBaseUrl = raw.memoryExtractionBaseUrl.trim()
     if (typeof raw.memoryExtractionModel === 'string') out.memoryExtractionModel = raw.memoryExtractionModel.trim()
     if (typeof raw.memoryMaxChars === 'number' && raw.memoryMaxChars >= 200 && raw.memoryMaxChars <= 8000) {

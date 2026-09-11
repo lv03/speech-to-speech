@@ -24,8 +24,6 @@ interface SettingsPayload {
   knowledgePreheatEnabled: boolean
   memoryEnabled: boolean
   memoryCloudConsent: boolean
-  memorySidecarPython: string
-  memorySidecarScript: string
   memoryExtractionBaseUrl: string
   memoryExtractionModel: string
   memoryMaxChars: number
@@ -59,8 +57,6 @@ const knowledgeRetrievalMode = document.getElementById('knowledge-retrieval-mode
 const knowledgePreheatEnabled = document.getElementById('knowledge-preheat-enabled') as HTMLInputElement
 const memoryEnabled = document.getElementById('memory-enabled') as HTMLInputElement
 const memoryCloudConsent = document.getElementById('memory-cloud-consent') as HTMLInputElement
-const memorySidecarPython = document.getElementById('memory-sidecar-python') as HTMLInputElement
-const memorySidecarScript = document.getElementById('memory-sidecar-script') as HTMLInputElement
 const memoryExtractionBaseUrl = document.getElementById('memory-extraction-base-url') as HTMLInputElement
 const memoryExtractionModel = document.getElementById('memory-extraction-model') as HTMLInputElement
 const memoryMaxChars = document.getElementById('memory-max-chars') as HTMLInputElement
@@ -133,8 +129,6 @@ function render(settings: SettingsPayload): void {
   knowledgePreheatEnabled.checked = settings.knowledgePreheatEnabled
   memoryEnabled.checked = settings.memoryEnabled
   memoryCloudConsent.checked = settings.memoryCloudConsent
-  memorySidecarPython.value = settings.memorySidecarPython
-  memorySidecarScript.value = settings.memorySidecarScript
   memoryExtractionBaseUrl.value = settings.memoryExtractionBaseUrl
   memoryExtractionModel.value = settings.memoryExtractionModel
   memoryMaxChars.value = String(settings.memoryMaxChars)
@@ -169,8 +163,6 @@ function collect(): SettingsPayload {
     knowledgePreheatEnabled: knowledgePreheatEnabled.checked,
     memoryEnabled: memoryEnabled.checked,
     memoryCloudConsent: memoryCloudConsent.checked,
-    memorySidecarPython: memorySidecarPython.value.trim(),
-    memorySidecarScript: memorySidecarScript.value.trim(),
     memoryExtractionBaseUrl: memoryExtractionBaseUrl.value.trim(),
     memoryExtractionModel: memoryExtractionModel.value.trim(),
     memoryMaxChars: Number(memoryMaxChars.value) || 1200,

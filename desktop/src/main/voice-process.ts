@@ -70,10 +70,6 @@ export interface VoiceOptions {
   memoryEnabled?: boolean
   /** 允许云端事实抽取（记忆写入的必要条件） */
   memoryCloudConsent?: boolean
-  /** 装有 voicemem 的解释器路径 */
-  memorySidecarPython?: string
-  /** 记忆 sidecar 入口脚本路径 */
-  memorySidecarScript?: string
   /** app-private 记忆目录 */
   memoryRoot?: string
   /** 事实抽取端点（启用记忆时必填） */
@@ -94,8 +90,6 @@ export interface VoiceEnvironmentOptions {
   llmApiKey?: string
   memoryEnabled?: boolean
   memoryCloudConsent?: boolean
-  memorySidecarPython?: string
-  memorySidecarScript?: string
   memoryRoot?: string
   memoryExtractionBaseUrl?: string
   memoryExtractionModel?: string
@@ -118,8 +112,6 @@ export function buildVoiceEnvironment(options: VoiceEnvironmentOptions): NodeJS.
   // otherwise show up in process listings and voice logs.
   for (const key of [
     'S2S_MEMORY_BACKEND',
-    'S2S_MEMORY_SIDECAR_PYTHON',
-    'S2S_MEMORY_SIDECAR_SCRIPT',
     'S2S_MEMORY_ROOT',
     'S2S_MEMORY_BASE_URL',
     'S2S_MEMORY_MODEL',
@@ -132,8 +124,7 @@ export function buildVoiceEnvironment(options: VoiceEnvironmentOptions): NodeJS.
   }
   if (options.memoryEnabled && options.memoryCloudConsent) {
     env.S2S_MEMORY_BACKEND = 'voicemem'
-    if (options.memorySidecarPython) env.S2S_MEMORY_SIDECAR_PYTHON = options.memorySidecarPython
-    if (options.memorySidecarScript) env.S2S_MEMORY_SIDECAR_SCRIPT = options.memorySidecarScript
+    // 源码集成后不再需要 sidecar 进程，vendor 代码直接导入
     if (options.memoryRoot) env.S2S_MEMORY_ROOT = options.memoryRoot
     if (options.memoryExtractionBaseUrl) env.S2S_MEMORY_BASE_URL = options.memoryExtractionBaseUrl
     if (options.memoryExtractionModel) env.S2S_MEMORY_MODEL = options.memoryExtractionModel
@@ -171,8 +162,6 @@ export class EmbeddedVoice {
   private readonly qmdProxyToken: string
   private readonly memoryEnabled: boolean
   private readonly memoryCloudConsent: boolean
-  private readonly memorySidecarPython: string
-  private readonly memorySidecarScript: string
   private readonly memoryRoot: string
   private readonly memoryExtractionBaseUrl: string
   private readonly memoryExtractionModel: string
@@ -211,8 +200,6 @@ export class EmbeddedVoice {
     this.qmdProxyToken = options.qmdProxyToken || ''
     this.memoryEnabled = options.memoryEnabled === true
     this.memoryCloudConsent = options.memoryCloudConsent === true
-    this.memorySidecarPython = options.memorySidecarPython || ''
-    this.memorySidecarScript = options.memorySidecarScript || ''
     this.memoryRoot = options.memoryRoot || ''
     this.memoryExtractionBaseUrl = options.memoryExtractionBaseUrl || ''
     this.memoryExtractionModel = options.memoryExtractionModel || ''
@@ -356,8 +343,6 @@ export class EmbeddedVoice {
       qmdProxyToken: this.qmdProxyToken,
       memoryEnabled: this.memoryEnabled,
       memoryCloudConsent: this.memoryCloudConsent,
-      memorySidecarPython: this.memorySidecarPython,
-      memorySidecarScript: this.memorySidecarScript,
       memoryRoot: this.memoryRoot,
       memoryExtractionBaseUrl: this.memoryExtractionBaseUrl,
       memoryExtractionModel: this.memoryExtractionModel,
