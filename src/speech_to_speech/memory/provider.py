@@ -15,6 +15,7 @@ from typing import Any
 from .config import MemoryConfig
 from .injection import DEFAULT_MAX_CHARS, InjectionDecision, build_injection
 from .sidecar_client import SidecarClient, SidecarError
+from .vendor_client import VendorClient, VendorClientError
 
 logger = logging.getLogger(__name__)
 
@@ -184,30 +185,46 @@ class MemoryProvider:
             self._degrade(method, exc)
             return ""
 
-    def _ensure_client(self) -> SidecarClient:
+    def _ensure_client(self):
+        """Return SidecarClient or VendorClient depending on mode."""
         if self._client is None:
             self._client = self._client_factory()
         return self._client
 
-    def _default_client_factory(self) -> SidecarClient:
-        assert self._config.sidecar_python and self._config.sidecar_script  # validated
-        return SidecarClient(
-            self._config.sidecar_python,
-            [
-                self._config.sidecar_script,
-                "--memory-root",
-                str(self._config.memory_root),
-                "--backend",
-                self._config.sidecar_backend,
-            ],
-            env=self._config.child_env(),
-            timeout_ms=self._config.interactive_timeout_ms,
-            background_timeout_ms=self._config.background_timeout_ms,
-        )
+    def _default_client_factory(self):
+        """Create appropriate client based on vendor mode."""
+        if self._config.is_vendor_mode:
+            # 源码集成模式：直接使用 adapter
+            return VendorClient(
+                memory_root=str(self._config.memory_root),
+                extraction_base_url=str(self._config.extraction_base_url),
+                extraction_model=self._config.extraction_model,
+                embedder_base_url=self._config.embedder_base_url,
+                vector_store=self._config.vector_store,
+                timeout_ms=self._config.interactive_timeout_ms,
+                background_timeout_ms=self._config.background_timeout_ms,
+            )
+        else:
+            # Sidecar 模式（向后兼容）
+            assert self._config.sidecar_python and self._config.sidecar_script
+            return SidecarClient(
+                self._config.sidecar_python,
+                [
+                    self._config.sidecar_script,
+                    "--memory-root",
+                    str(self._config.memory_root),
+                    "--backend",
+                    self._config.sidecar_backend,
+                ],
+                env=self._config.child_env(),
+                timeout_ms=self._config.interactive_timeout_ms,
+                background_timeout_ms=self._config.background_timeout_ms,
+            )
 
     def _degrade(self, method: str, exc: BaseException) -> None:
         self._degraded_reason = f"{method}: {exc}"[:200]
-        logger.warning("memory sidecar %s failed: %s", method, exc)
+        error_type = "vendor" if self._config.is_vendor_mode else "sidecar"
+        logger.warning("memory %s %s failed: %s", error_type, method, exc)
 
 
 __all__ = ["MemoryProvider", "MemoryProviderError"]

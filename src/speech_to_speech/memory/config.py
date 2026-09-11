@@ -60,15 +60,22 @@ class MemoryConfig:
     def enabled(self) -> bool:
         return self.backend == BACKEND_VOICEMEM
 
+    @property
+    def is_vendor_mode(self) -> bool:
+        """True when using vendor code (no sidecar), False when using sidecar."""
+        return self.enabled and not (self.sidecar_python and self.sidecar_script)
+
     def validate(self) -> None:
-        """Fail closed when enabled without its required inputs."""
+        """Fail closed when enabled without its required inputs.
+        
+        源码集成后不再需要 sidecar_python 和 sidecar_script。
+        """
         if not self.enabled:
             return
+        # 源码集成模式：只需要 memory_root 和 extraction_base_url
         missing = [
             name
             for name, value in (
-                ("sidecar_python", self.sidecar_python),
-                ("sidecar_script", self.sidecar_script),
                 ("memory_root", self.memory_root),
                 ("extraction_base_url", self.extraction_base_url),
                 ("embedder_base_url", self.embedder_base_url),
@@ -77,10 +84,7 @@ class MemoryConfig:
         ]
         if missing:
             raise MemoryConfigError("memory backend 'voicemem' requires " + ", ".join(missing))
-        if not os.path.exists(str(self.sidecar_script)):
-            raise MemoryConfigError(f"sidecar script not found: {self.sidecar_script}")
-        if not os.path.exists(str(self.sidecar_python)):
-            raise MemoryConfigError(f"sidecar interpreter not found: {self.sidecar_python}")
+        # sidecar 路径检查已移除（源码集成后不需要）
         if self.vector_store not in VECTOR_STORES:
             raise MemoryConfigError(
                 f"memory vector_store must be one of {', '.join(VECTOR_STORES)}; got {self.vector_store!r}"
