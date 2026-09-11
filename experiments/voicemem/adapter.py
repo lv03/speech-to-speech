@@ -477,12 +477,11 @@ class _VoicememBackend:
         _force_telemetry_off()
         self._memory_root = Path(memory_root)
         try:
-            from voicemem.config import build_kwargs
-            from voicemem.core import VoiceMem
-        except ImportError as exc:  # pragma: no cover - depends on the venv
+            from speech_to_speech.memory.voicemem_vendor.config import build_kwargs
+            from speech_to_speech.memory.voicemem_vendor.core import VoiceMem
+        except ImportError as exc:  # pragma: no cover - vendor code import failed
             raise MemoryBackendUnavailableError(
-                "voicemem is not importable in this interpreter; install it in a dedicated venv "
-                "(see experiments/voicemem/README.md)"
+                f"voicemem vendor code is not available: {exc}"
             ) from exc
 
         self._memory_root.mkdir(parents=True, exist_ok=True)
@@ -527,7 +526,7 @@ class _VoicememBackend:
                 raise MemoryNotConfiguredError(
                     "S2S_MEMORY_EMBEDDER=qmd requires S2S_MEMORY_EMBEDDER_BASE_URL"
                 )
-            from voicemem.leftbrain.cognitive_graph.local_query_classifier import LocalQueryClassifier
+            from speech_to_speech.memory.voicemem_vendor.leftbrain.cognitive_graph.local_query_classifier import LocalQueryClassifier
 
             shared = QmdEmbedder(base_url=embed_base)
             # Fail closed: if the QMD daemon is not serving embeddings, memory must
@@ -552,7 +551,7 @@ class _VoicememBackend:
                 raise MemoryNotConfiguredError(
                     "S2S_MEMORY_EMBEDDER=llama-cpp requires S2S_MEMORY_EMBEDDER_GGUF"
                 )
-            from voicemem.leftbrain.cognitive_graph.local_query_classifier import LocalQueryClassifier
+            from speech_to_speech.memory.voicemem_vendor.leftbrain.cognitive_graph.local_query_classifier import LocalQueryClassifier
 
             local = LlamaCppEmbedder(
                 model_path=gguf,
@@ -578,7 +577,7 @@ class _VoicememBackend:
                 query_prefix=os.environ.get("S2S_MEMORY_EMBEDDER_QUERY_PREFIX", QWEN3_QUERY_PREFIX),
                 doc_prefix=os.environ.get("S2S_MEMORY_EMBEDDER_DOC_PREFIX", ""),
             )
-            from voicemem.leftbrain.cognitive_graph.local_query_classifier import LocalQueryClassifier
+            from speech_to_speech.memory.voicemem_vendor.leftbrain.cognitive_graph.local_query_classifier import LocalQueryClassifier
 
             kwargs["embedding"] = lambda: remote
             # main's build_kwargs emits the canonical key `slots`; older builds used

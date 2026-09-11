@@ -66,6 +66,9 @@ dependencies = [
     "espeakng-loader>=0.2.4; platform_system == 'Darwin'",
     "spacy>=3.8.4; platform_system == 'Darwin'",
     "phonemizer-fork>=3.3.2; platform_system == 'Darwin'",
+    # VoiceMem leftbrain dependencies (source integrated, no transformers conflict)
+    "mem0ai>=0.1.0",
+    "sqlalchemy>=2.0",
 ]
 
 [project.optional-dependencies]
