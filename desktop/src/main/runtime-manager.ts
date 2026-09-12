@@ -65,6 +65,8 @@ export interface RuntimeManagerOptions {
   retrievalPreference?: RetrievalPreference
   preheatEnabled?: boolean
   modelUnavailableReason?: string
+  /** Diagnostics sink; defaults to silence so tests stay quiet. */
+  log?: (message: string) => void
   qmdRuntime: RuntimeQmdProcess
   qmdClient: QmdClient
   invalidateHandles?: () => void
@@ -149,6 +151,7 @@ export class RuntimeManager {
   private readonly now: () => Date
   private readonly sleep: (milliseconds: number) => Promise<void>
   private readonly retryDelaysMs: number[]
+  private readonly log: (message: string) => void
   private readonly listeners = new Set<(snapshot: PublicKnowledgeSnapshot) => void>()
   private readonly modelProgress = new Map<string, number>()
   private readonly unsubscribeModelProgress: (() => void) | undefined
@@ -187,6 +190,7 @@ export class RuntimeManager {
     this.now = options.now ?? (() => new Date())
     this.sleep = options.sleep ?? ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)))
     this.retryDelaysMs = options.retryDelaysMs ?? [1000, 2000, 4000]
+    this.log = options.log ?? (() => undefined)
     this.memoryEnabled = options.memoryEnabled === true
     this.retrievalPreference = options.retrievalPreference ?? 'auto'
     this.preheatEnabled = options.preheatEnabled ?? true
@@ -219,11 +223,18 @@ export class RuntimeManager {
   }
 
   private setState(name: RuntimeStateName, collectionId?: string, reason?: string): void {
+    const previous = this.currentState
     this.currentState = {
       name,
       ...(collectionId ? { collectionId } : {}),
       ...(reason ? { reason } : {}),
       updatedAt: this.now().toISOString(),
+    }
+    // Knowledge availability was invisible in the logs: a search that fails
+    // during indexing looked like a broken feature.
+    if (previous.name !== name || previous.reason !== reason) {
+      const detail = [collectionId ? `collection ${collectionId}` : null, reason ?? null].filter(Boolean).join('，')
+      this.log(`知识库状态：${previous.name} → ${name}${detail ? `（${detail}）` : ''}`)
     }
     this.service.setRuntimeState?.({ ...this.currentState })
     void this.publish()
@@ -517,7 +528,13 @@ export class RuntimeManager {
         return
       } catch (error) {
         lastError = error
+        const message = error instanceof Error ? error.message : String(error)
         const delay = this.retryDelaysMs[attempt]
+        this.log(
+          delay === undefined
+            ? `QMD daemon 启动失败：${message}`
+            : `QMD daemon 启动失败：${message}；${delay}ms 后重试`,
+        )
         if (delay === undefined) break
         await this.sleep(delay)
       }
@@ -528,6 +545,7 @@ export class RuntimeManager {
   private async ensureQmdReady(): Promise<void> {
     if (this.qmdStarted) {
       if (await this.qmdRuntime.health()) return
+      this.log('QMD daemon 无响应，重新启动')
       await this.qmdRuntime.stop()
       this.qmdStarted = false
       this.clearQmdBindings()
@@ -602,7 +620,9 @@ export class RuntimeManager {
         for (const collection of enabled) await this.verifyQuery(collection.collectionId)
         if (!(await this.qmdRuntime.health())) throw new Error('QMD daemon health check failed')
         this.setState(this.selectedProfile()?.mode === 'hybrid' ? 'ready_hybrid' : 'ready_vec')
-      } catch {
+      } catch (error) {
+        const failure = error instanceof Error ? error.message : String(error)
+        this.log(`知识库启动校验失败：${failure}`)
         this.clearQmdBindings()
         if (this.qmdStarted) {
           await this.qmdRuntime.stop().catch(() => undefined)
@@ -686,7 +706,9 @@ export class RuntimeManager {
         await this.qmdClient.status()
         this.setState('indexing', collectionId)
         this.invalidateHandles?.()
+        const indexingStartedAt = Date.now()
         await this.service.reindex(collectionId)
+        this.log(`索引重建耗时 ${((Date.now() - indexingStartedAt) / 1000).toFixed(1)}s（collection ${collectionId}）`)
         await this.verifyQuery(collectionId)
         if (!(await this.qmdRuntime.health())) throw new Error('QMD daemon health check failed')
         await this.setStateAfterIndexing()
@@ -699,9 +721,11 @@ export class RuntimeManager {
             this.qmdStarted = false
           }
         }
+        const failure = error instanceof Error ? error.message : String(error)
         if (cancelled) {
           this.setState('needs_consent', collectionId, 'Knowledge preparation cancelled')
         } else {
+          this.log(`知识库准备失败：${failure}`)
           this.setState(modelStage ? 'failed' : 'degraded', collectionId, 'Knowledge preparation failed')
         }
         if (!modelStage && !cancelled) {

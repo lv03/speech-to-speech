@@ -5,7 +5,11 @@ import { expect, test } from 'vitest'
 
 import { prepareQmdResources } from '../scripts/prepare-qmd-resources.mjs'
 
-test('copies qmd and its production dependency closure without desktop dev dependencies', async () => {
+// These two copy the real 170 MB production closure of @tobilu/qmd into a temp
+// dir, so the default 5s per-test budget is not enough on a busy machine.
+const COPY_TIMEOUT_MS = 60_000
+
+test('copies qmd and its production dependency closure without desktop dev dependencies', { timeout: COPY_TIMEOUT_MS }, async () => {
   const destination = await mkdtemp(join(tmpdir(), 's2s-qmd-resources-'))
   const sourceNodeModules = join(process.cwd(), 'node_modules')
 
@@ -20,12 +24,17 @@ test('copies qmd and its production dependency closure without desktop dev depen
   expect(copied).not.toContain('electron')
   expect(copied).not.toContain('vitest')
   // The memory embed route is applied to the copied bundle at build time.
-  expect(embedRoutePatch).toBe('applied')
+  // 'already' happens when the source node_modules was patched in place by
+  // `npm run dev`; either way the destination must end up with the route.
+  expect(['applied', 'already']).toContain(embedRoutePatch)
   const server = await readFile(join(destination, 'node_modules', '@tobilu', 'qmd', 'dist', 'mcp', 'server.js'), 'utf8')
   expect(server).toContain('pathname === "/embed"')
+  // Packaged memory depends on the route embedding through the store's
+  // configured model, not the process-wide default one.
+  expect(server).toContain('store?.internal?.llm ?? getDefaultLlamaCpp()')
 })
 
-test('keeps only the requested platform native prebuilds', async () => {
+test('keeps only the requested platform native prebuilds', { timeout: COPY_TIMEOUT_MS }, async () => {
   const destination = await mkdtemp(join(tmpdir(), 's2s-qmd-platform-'))
   const sourceNodeModules = join(process.cwd(), 'node_modules')
 

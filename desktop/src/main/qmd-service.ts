@@ -58,6 +58,8 @@ export interface QmdServiceOptions {
   now?: () => Date
   handleTtlMs?: number
   maxHandles?: number
+  /** Diagnostics sink; defaults to silence so tests stay quiet. */
+  log?: (message: string) => void
 }
 
 const INCLUDE_PATTERN = '**/*.md' as const
@@ -144,6 +146,7 @@ export class QmdService implements KnowledgeService {
   private currentState: RuntimeState
   private runtimeState: RuntimeState | null = null
   private retrievalMode: RetrievalMode = 'vec-only'
+  private readonly log: (message: string) => void
   private currentIndexFingerprint: string | null = null
   private fingerprintMutation = Promise.resolve()
 
@@ -154,6 +157,7 @@ export class QmdService implements KnowledgeService {
     this.now = options.now ?? (() => new Date())
     this.docidTtlMs = options.handleTtlMs ?? 30 * 60 * 1000
     this.maxDocids = options.maxHandles ?? 1024
+    this.log = options.log ?? (() => undefined)
     this.currentState = state('no_collection', this.now)
     this.loaded = this.load()
   }
@@ -192,6 +196,10 @@ export class QmdService implements KnowledgeService {
         record.lastIndexedAt = null
         this.invalidateCollectionHandles(record.collectionId)
         changed = true
+        this.log(
+          `索引指纹变化（检索档位或模型版本），` +
+            `collection ${record.collectionId} 需要重建索引`,
+        )
       }
       this.recalculateState()
       if (changed) await this.save()
@@ -360,6 +368,7 @@ export class QmdService implements KnowledgeService {
       this.invalidateCollectionHandles(collectionId)
       this.recalculateState()
       await this.save()
+      this.log(`开始重建索引：collection ${collectionId}（root=${record.root}）`)
       try {
         if (!this.configuredCollections.has(collectionId)) {
           await runner.add(this.internalName(record), record.root, record.include)
@@ -373,10 +382,12 @@ export class QmdService implements KnowledgeService {
         record.indexFingerprint = this.currentIndexFingerprint
         this.recalculateState()
         await this.save()
+        this.log(`索引重建完成：collection ${collectionId}`)
       } catch (error) {
         record.indexState = 'failed'
         this.recalculateState()
         await this.save()
+        this.log(`索引重建失败：collection ${collectionId}：${error instanceof Error ? error.message : String(error)}`)
         throw new KnowledgeError('knowledge_not_ready', 'Knowledge indexing failed')
       }
     })

@@ -515,8 +515,6 @@ async function startVoice(): Promise<void> {
     llmReasoningEffort: settings.llmReasoningEffort,
     memoryEnabled: settings.memoryEnabled,
     memoryCloudConsent: settings.memoryCloudConsent,
-    memorySidecarPython: settings.memorySidecarPython,
-    memorySidecarScript: settings.memorySidecarScript,
     memoryRoot: join(app.getPath('userData'), 'memory'),
     memoryExtractionBaseUrl: settings.memoryExtractionBaseUrl,
     memoryExtractionModel: settings.memoryExtractionModel,
@@ -895,9 +893,11 @@ app.whenReady().then(async () => {
   secretStore = new SecretStore(join(app.getPath('userData'), 'secrets.json'))
   if (secretStore.isAvailable()) settingsStore.migrateLegacyLlmApiKey(secretStore)
   const qmdResourceRoot = app.isPackaged ? join(process.resourcesPath, 'qmd') : join(__dirname, '../..')
+  const knowledgeLog = (message: string): void => console.log(`[desktop] ${message}`)
   knowledgeService = new QmdService({
     metadataPath: join(app.getPath('userData'), 'knowledge', 'collections.json'),
     runner: new QmdIndexer({ resourceRoot: qmdResourceRoot, dataRoot: app.getPath('userData') }),
+    log: knowledgeLog,
   })
   const runtimeManifestResult = loadRuntimeManifest()
   const runtimeManifest = runtimeManifestResult.manifest
@@ -920,7 +920,11 @@ app.whenReady().then(async () => {
   if (effectiveRetrievalPreference !== configuredRetrievalPreference) {
     settingsStore?.save({ knowledgeRetrievalMode: effectiveRetrievalPreference })
   }
-  const qmdRuntime = new QmdRuntime({ resourceRoot: qmdResourceRoot, dataRoot: app.getPath('userData') })
+  const qmdRuntime = new QmdRuntime({
+    resourceRoot: qmdResourceRoot,
+    dataRoot: app.getPath('userData'),
+    log: knowledgeLog,
+  })
   const qmdClient = new QmdMcpClient({ endpoint: () => qmdRuntime.endpoint?.baseUrl ?? '' })
   runtimeManager = new RuntimeManager({
     service: knowledgeService,
@@ -934,6 +938,7 @@ app.whenReady().then(async () => {
     retrievalPreference: effectiveRetrievalPreference,
     preheatEnabled: settingsStore?.get().knowledgePreheatEnabled ?? true,
     memoryEnabled: settingsStore?.get().memoryEnabled ?? false,
+    log: knowledgeLog,
     modelUnavailableReason: app.isPackaged ? runtimeManifestResult.error : undefined,
     qmdRuntime,
     qmdClient,

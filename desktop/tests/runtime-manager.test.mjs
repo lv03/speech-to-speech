@@ -170,13 +170,16 @@ function fakeDependencies({ present = false, memoryEnabled = false, failStarts =
     },
     async get() { return '' },
   }
+  const lines = []
   const result = {
     events,
+    lines,
     service,
     modelStore,
     qmdRuntime,
     qmdClient,
     manager: new RuntimeManager({
+      log: (line) => lines.push(line),
       service,
       modelStore,
       modelAssetId: 'embedding',
@@ -670,4 +673,41 @@ test('disabling memory stops a daemon that no collection needs', async () => {
 
   expect(status.ok).toBe(false)
   expect(dependencies.events).toContain('qmd.stop')
+})
+
+// ── knowledge availability must be visible in the logs ──────────────────────
+
+test('logs every knowledge state transition with its reason', async () => {
+  const { manager, lines } = fakeDependencies()
+  await manager.addCollection('/private/notes')
+
+  expect(lines).toContain('知识库状态：no_collection → needs_consent')
+})
+
+test('logs how long an index rebuild took', async () => {
+  const { manager, lines } = fakeDependencies({ present: true })
+  await manager.addCollection('/private/notes')
+
+  await manager.reindex('col_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', true)
+
+  expect(lines.some((line) => /^索引重建耗时 \d+\.\ds（collection col_a+）$/.test(line))).toBe(true)
+})
+
+test('logs the underlying reason when preparation fails', async () => {
+  const { manager, lines } = fakeDependencies({ present: true, failInitialize: true })
+  await manager.addCollection('/private/notes')
+
+  await expect(manager.reindex('col_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', true)).rejects.toThrow()
+
+  expect(lines.some((line) => line.includes('知识库准备失败：MCP initialize failed'))).toBe(true)
+  expect(lines.some((line) => line.includes('知识库状态：installing → degraded'))).toBe(true)
+})
+
+test('logs qmd daemon start failures and retries', async () => {
+  const { manager, lines } = fakeDependencies({ present: true, failStarts: 1 })
+  await manager.addCollection('/private/notes')
+
+  await manager.reindex('col_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', true)
+
+  expect(lines.some((line) => line.includes('QMD daemon 启动失败：QMD daemon failed to start；1000ms 后重试'))).toBe(true)
 })

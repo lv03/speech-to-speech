@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, mkdir, stat, writeFile } from 'node:fs/promises'
+import { chmod, mkdtemp, mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from 'vitest'
@@ -12,6 +12,21 @@ async function createQmdResourceRoot() {
   await writeFile(join(packageRoot, 'package.json'), JSON.stringify({ bin: { qmd: 'bin/qmd' } }))
   await writeFile(join(packageRoot, 'bin', 'qmd'), '#!/usr/bin/env node\n')
   return root
+}
+
+/**
+ * Silence every diagnostic seam by default: the daemon sweep would otherwise
+ * run a real `ps`, and a test that hands the runtime a live pid would signal a
+ * real process. Tests that assert on reaping inject their own spies.
+ */
+function createRuntime(options) {
+  return new QmdRuntime({
+    log: () => {},
+    listProcesses: async () => [],
+    killProcessGroup: () => true,
+    killProcess: () => {},
+    ...options,
+  })
 }
 
 function fakeChild({ exited = false } = {}) {
@@ -75,7 +90,7 @@ test('starts packaged qmd with Electron Node and app-private environment', async
   await writeFile(configPath, 'models: {}\n', { mode: 0o644 })
   const child = fakeChild()
   let spawnRequest
-  const runtime = new QmdRuntime({
+  const runtime = createRuntime({
     resourceRoot,
     dataRoot,
     portProvider: async () => 8321,
@@ -132,7 +147,7 @@ test('starts packaged qmd with Electron Node and app-private environment', async
 test('rejects a qmd process that exits before the initialize probe', async () => {
   const resourceRoot = await createQmdResourceRoot()
   const dataRoot = await mkdtemp(join(tmpdir(), 's2s-qmd-data-'))
-  const runtime = new QmdRuntime({
+  const runtime = createRuntime({
     resourceRoot,
     dataRoot,
     portProvider: async () => 8322,
@@ -147,7 +162,7 @@ test('rejects immediately when the qmd process emits an error during startup', a
   const resourceRoot = await createQmdResourceRoot()
   const dataRoot = await mkdtemp(join(tmpdir(), 's2s-qmd-data-'))
   let child
-  const runtime = new QmdRuntime({
+  const runtime = createRuntime({
     resourceRoot,
     dataRoot,
     portProvider: async () => 8325,
@@ -168,7 +183,7 @@ test('does not accept an HTTP QMD resource or a non-successful probe', async () 
   const resourceRoot = await createQmdResourceRoot()
   const dataRoot = await mkdtemp(join(tmpdir(), 's2s-qmd-data-'))
   const child = fakeChild()
-  const runtime = new QmdRuntime({
+  const runtime = createRuntime({
     resourceRoot,
     dataRoot,
     portProvider: async () => 8323,
@@ -186,7 +201,7 @@ test('reports an unexpected daemon exit and clears its endpoint', async () => {
   const dataRoot = await mkdtemp(join(tmpdir(), 's2s-qmd-data-'))
   const child = fakeChild()
   const exits = []
-  const runtime = new QmdRuntime({
+  const runtime = createRuntime({
     resourceRoot,
     dataRoot,
     portProvider: async () => 8324,
@@ -205,4 +220,184 @@ test('reports an unexpected daemon exit and clears its endpoint', async () => {
 
   expect(exits).toEqual([{ unexpected: true, code: 1, signal: 'SIGTERM' }])
   expect(runtime.endpoint).toBeNull()
+})
+
+// ── daemon lifecycle: no leaks across restarts ──────────────────────────────
+
+const HEALTHY_PROBE = async () => ({
+  ok: true,
+  status: 200,
+  headers: new Headers(),
+  text: async () => 'event: message\ndata: {"result":{"protocolVersion":"2025-06-18","serverInfo":{"name":"qmd","version":"2.8.3"}}}\n\n',
+})
+
+function fakeDaemonChild({ pid = 4242 } = {}) {
+  const child = fakeChild()
+  child.pid = pid
+  return child
+}
+
+test('spawns the daemon in its own process group', async () => {
+  const resourceRoot = await createQmdResourceRoot()
+  const dataRoot = await mkdtemp(join(tmpdir(), 's2s-qmd-data-'))
+  let spawnRequest
+  const runtime = createRuntime({
+    resourceRoot,
+    dataRoot,
+    portProvider: async () => 8330,
+    spawnProcess: (command, args, options) => {
+      spawnRequest = { command, args, options }
+      return fakeDaemonChild()
+    },
+    fetch: HEALTHY_PROBE,
+  })
+
+  await runtime.start()
+
+  // bin/qmd re-spawns the real server, so the wrapper must lead a group we can kill.
+  expect(spawnRequest.options.detached).toBe(true)
+})
+
+test('records the running daemon and kills its whole group on stop', async () => {
+  const resourceRoot = await createQmdResourceRoot()
+  const dataRoot = await mkdtemp(join(tmpdir(), 's2s-qmd-data-'))
+  const daemonStatePath = join(dataRoot, 'qmd', 'daemon.json')
+  const child = fakeDaemonChild({ pid: 4243 })
+  const groupKills = []
+  const runtime = createRuntime({
+    resourceRoot,
+    dataRoot,
+    daemonStatePath,
+    portProvider: async () => 8331,
+    spawnProcess: () => child,
+    fetch: HEALTHY_PROBE,
+    killProcessGroup: (pid, signal) => {
+      groupKills.push([pid, signal])
+      return true
+    },
+  })
+
+  await runtime.start()
+  expect(JSON.parse(await readFile(daemonStatePath, 'utf8'))).toMatchObject({ pid: 4243, port: 8331, ownerPid: process.pid })
+
+  await runtime.stop()
+
+  // The wrapper alone is not enough: the group kill is what stops the server.
+  expect(groupKills).toEqual([[4243, 'SIGTERM']])
+  await expect(readFile(daemonStatePath, 'utf8')).rejects.toThrow()
+})
+
+test('reaps the daemon recorded by a previous run before spawning', async () => {
+  const resourceRoot = await createQmdResourceRoot()
+  const dataRoot = await mkdtemp(join(tmpdir(), 's2s-qmd-data-'))
+  const daemonStatePath = join(dataRoot, 'qmd', 'daemon.json')
+  await mkdir(join(dataRoot, 'qmd'), { recursive: true })
+  // process.ppid is alive by definition; the kill is stubbed so nothing is signalled.
+  await writeFile(daemonStatePath, JSON.stringify({ pid: process.ppid, port: 7000, startedAt: '2026-09-11T00:00:00.000Z', ownerPid: 1 }))
+  const groupKills = []
+  const lines = []
+  const runtime = createRuntime({
+    resourceRoot,
+    dataRoot,
+    daemonStatePath,
+    portProvider: async () => 8332,
+    spawnProcess: () => fakeDaemonChild({ pid: 4244 }),
+    fetch: HEALTHY_PROBE,
+    log: (line) => lines.push(line),
+    killProcessGroup: (pid, signal) => {
+      groupKills.push([pid, signal])
+      return true
+    },
+    readProcessCommand: async () => `${process.execPath} bin/qmd mcp --http --host ::1 --port 7000`,
+  })
+
+  await runtime.start()
+
+  expect(groupKills).toEqual([[process.ppid, 'SIGTERM']])
+  expect(lines.some((line) => line.includes('回收上次残留的 QMD daemon'))).toBe(true)
+})
+
+test('leaves a live process alone when the recorded pid was recycled', async () => {
+  const resourceRoot = await createQmdResourceRoot()
+  const dataRoot = await mkdtemp(join(tmpdir(), 's2s-qmd-data-'))
+  const daemonStatePath = join(dataRoot, 'qmd', 'daemon.json')
+  await mkdir(join(dataRoot, 'qmd'), { recursive: true })
+  await writeFile(daemonStatePath, JSON.stringify({ pid: process.ppid, port: 7000, startedAt: '2026-09-11T00:00:00.000Z', ownerPid: 1 }))
+  const groupKills = []
+  const runtime = createRuntime({
+    resourceRoot,
+    dataRoot,
+    daemonStatePath,
+    portProvider: async () => 8333,
+    spawnProcess: () => fakeDaemonChild({ pid: 4245 }),
+    fetch: HEALTHY_PROBE,
+    killProcessGroup: (pid, signal) => {
+      groupKills.push([pid, signal])
+      return true
+    },
+    readProcessCommand: async () => '/usr/bin/some-other-daemon',
+  })
+
+  await runtime.start()
+
+  expect(groupKills).toEqual([])
+})
+
+test('sweeps orphaned daemons from older runs but not another instance"s', async () => {
+  const resourceRoot = await createQmdResourceRoot()
+  const dataRoot = await mkdtemp(join(tmpdir(), 's2s-qmd-data-'))
+  const entrypoint = join(resourceRoot, 'node_modules', '@tobilu', 'qmd', 'bin', 'qmd')
+  const groupKills = []
+  const directKills = []
+  const lines = []
+  const runtime = createRuntime({
+    resourceRoot,
+    dataRoot,
+    portProvider: async () => 8334,
+    killProcess: (pid, signal) => { directKills.push([pid, signal]) },
+    spawnProcess: () => fakeDaemonChild({ pid: 4246 }),
+    fetch: HEALTHY_PROBE,
+    log: (line) => lines.push(line),
+    killProcessGroup: (pid, signal) => {
+      groupKills.push([pid, signal])
+      return true
+    },
+    listProcesses: async () => [
+      // Wrapper shape, orphaned.
+      { pid: 5001, ppid: 1, command: `${process.execPath} ${entrypoint} mcp --http --host ::1 --port 7001` },
+      // Server shape: the leaked child runs dist/cli/qmd.js, not bin/qmd.
+      { pid: 5004, ppid: 1, command: `${process.execPath} ${join(resourceRoot, 'node_modules', '@tobilu', 'qmd', 'dist', 'cli', 'qmd.js')} mcp --http --host ::1 --port 7004` },
+      // Same command but another app instance still owns it.
+      { pid: 5002, ppid: 77, command: `${process.execPath} ${entrypoint} mcp --http --host ::1 --port 7002` },
+      { pid: 5003, ppid: 1, command: '/usr/bin/unrelated --port 7003' },
+    ],
+  })
+
+  await runtime.start()
+
+  expect(groupKills).toEqual([[5001, 'SIGTERM'], [5004, 'SIGTERM']])
+  // The direct signal is what reaches a server whose wrapper group is gone.
+  expect(directKills).toEqual([[5001, 'SIGTERM'], [5004, 'SIGTERM']])
+  expect(lines.some((line) => line.includes('回收孤儿 QMD daemon（pid=5001）'))).toBe(true)
+  expect(lines.some((line) => line.includes('回收孤儿 QMD daemon（pid=5004）'))).toBe(true)
+})
+
+test('logs a daemon exit with its code and signal', async () => {
+  const resourceRoot = await createQmdResourceRoot()
+  const dataRoot = await mkdtemp(join(tmpdir(), 's2s-qmd-data-'))
+  const child = fakeDaemonChild({ pid: 4247 })
+  const lines = []
+  const runtime = createRuntime({
+    resourceRoot,
+    dataRoot,
+    portProvider: async () => 8335,
+    spawnProcess: () => child,
+    fetch: HEALTHY_PROBE,
+    log: (line) => lines.push(line),
+  })
+
+  await runtime.start()
+  child.emitExit()
+
+  expect(lines.some((line) => line.includes('QMD daemon 退出'))).toBe(true)
 })

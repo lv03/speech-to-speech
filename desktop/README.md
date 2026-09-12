@@ -14,10 +14,38 @@
 ```bash
 cd desktop
 npm install
-npm run dev        # 热重载开发
+npm run dev        # 热重载开发（会先给 QMD bundle 打 /embed 补丁，见下）
 npm run build      # 构建到 out/
 npm run typecheck  # 类型检查
 ```
+
+### 首次搭建还需要什么（`npm install` 不够）
+
+知识库运行时（QMD daemon + 嵌入/重排/生成模型）不是仓库内容，`npm run dev` 也不能凭空
+生成它。缺了它，知识库和**记忆**都用不了（记忆嵌入复用 QMD 的嵌入模型，没有 daemon 就
+没有 `/embed` 端点；语音引擎会以"无记忆"继续运行，日志出现 `[desktop] 记忆嵌入不可用：…`）。
+
+1. **Runtime manifest**（`.gitignore` 忽略 `build/`，所以不在仓库里）：
+   - `desktop/build/runtime-manifest.json`：staging 基线，带 `.sig` 签名；
+   - `desktop/build/runtime-manifest.hybrid.json`：开发用的未签名 hybrid manifest
+     （批准 `vec-only` + `hybrid`，并在基线之上补 reranker/generator），由
+     `npm run make:hybrid-manifest` 从基线生成，模型 sha256 取本机 qmd 缓存；
+   - 发布/打包流程需要 `RUNTIME_ASSETS_SIGNATURE_FILE` 与 `RUNTIME_MANIFEST_PUBLIC_KEY_FILE`
+     验签；开发模式可用 `RUNTIME_MANIFEST_PATH` 指定 manifest。
+   - 拿到基线的渠道是发布/staging 产物（或同事拷贝），仓库里没有。
+2. **模型权重**：embedding / reranker / generator 三个 GGUF（约 2.5GB）由首次运行时按
+   manifest 里的 URL 下载，需要网络。
+3. **平台**：manifest 目前只覆盖 `darwin-arm64`（python-runtime / wheelhouse 资产按平台打包）。
+4. **个人数据不进仓库**：记忆库目录（`userData/memory`）、知识库路径、LLM key、
+   记忆抽取端点与同意开关都在 settings/secrets 里，每台机器各自配置。
+
+### QMD 补丁（`patches/`）
+
+记忆需要 `POST /embed`，而上游 QMD（最新也是 2.8.3）只暴露 `/mcp`、`/query`、`/search`、
+`/health`，不提供原始向量。所以 `patches/qmd-embed-route.patch` 给 daemon 加了这个路由：
+开发树由 `npm run dev` 自动就地应用（`scripts/apply-qmd-patches.mjs`，幂等），打包时由
+`prepare-qmd-resources.mjs` 应用到拷贝出来的 bundle。升级 QMD 前请读
+[`patches/README.md`](./patches/README.md) 里列出的三个依赖点。
 
 ## 目录结构
 

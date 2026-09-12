@@ -41,6 +41,7 @@ async function fixture(options = {}) {
     now: options.now,
     handleTtlMs: options.handleTtlMs,
     maxHandles: options.maxHandles,
+    log: options.log,
   })
   return { root, notes, metadataPath, calls, clientCalls, service }
 }
@@ -408,4 +409,50 @@ test('exposes a public docid contract and accepts that docid for document reads'
     docid: hit.docid,
     content: 'content for #internal-docid',
   })
+})
+
+// ── index availability diagnostics ──────────────────────────────────────────
+
+test('logs why an index has to be rebuilt after a fingerprint change', async () => {
+  const lines = []
+  const { notes, service } = await fixture({ log: (line) => lines.push(line) })
+  service.setIndexFingerprint('f'.repeat(64))
+  const collection = await service.addCollection(notes, 'Logged notes')
+  await service.reindex(collection.collectionId)
+  lines.length = 0
+
+  service.setIndexFingerprint('e'.repeat(64))
+  await service.snapshot()
+
+  expect(lines.some((line) => line.includes('索引指纹变化') && line.includes(collection.collectionId))).toBe(true)
+})
+
+test('logs the start and the completion of an index rebuild', async () => {
+  const lines = []
+  const { notes, service } = await fixture({ log: (line) => lines.push(line) })
+  service.setIndexFingerprint('f'.repeat(64))
+  const collection = await service.addCollection(notes, 'Logged notes')
+
+  await service.reindex(collection.collectionId)
+
+  expect(lines).toContain(`开始重建索引：collection ${collection.collectionId}（root=${await realpath(notes)}）`)
+  expect(lines).toContain(`索引重建完成：collection ${collection.collectionId}`)
+})
+
+test('logs a failed index rebuild with its cause', async () => {
+  const lines = []
+  const failing = {
+    add: async () => {},
+    remove: async () => {},
+    reindex: async () => { throw new Error('embedding backend unreachable') },
+    deleteIndex: async () => {},
+  }
+  const { service } = await fixture({ runner: failing, log: (line) => lines.push(line) })
+  service.setIndexFingerprint('f'.repeat(64))
+  const root = await mkdtemp(join(tmpdir(), 's2s-qmd-service-notes-'))
+  const collection = await service.addCollection(root, 'Failing notes')
+
+  await expect(service.reindex(collection.collectionId)).rejects.toMatchObject({ code: 'knowledge_not_ready' })
+
+  expect(lines.some((line) => line.includes('索引重建失败') && line.includes('embedding backend unreachable'))).toBe(true)
 })
