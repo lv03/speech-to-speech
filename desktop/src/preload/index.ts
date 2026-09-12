@@ -42,6 +42,8 @@ export interface DesktopApi {
   toggleVoice(): Promise<Record<string, unknown>>
   /** 查询语音引擎状态 */
   voiceStatus(): Promise<Record<string, unknown>>
+  memoryHealth(): Promise<Record<string, unknown> | null>
+  onMemoryHealth(cb: (health: Record<string, unknown> | null) => void): void
   /** 语音引擎就绪事件 */
   onVoiceReady(cb: () => void): void
   /** 语音引擎错误事件 */

@@ -120,6 +120,48 @@
 
 ---
 
+## ⚠️ Vendor 模式的协议要求（2026-09-11 修复）
+
+源码集成（vendor）模式下 `MemoryProvider` 不再开 sidecar 进程，而是直接驱动
+`VendorClient`。**两条硬约束**，违反任何一条都会让记忆功能在对话中途炸掉：
+
+1. **必须实现 sidecar 协议面**。Provider 对四个动词一律走
+   `client.request(method, params)`：`prefetch_partial`、`prefetch_final`、`observe`、
+   `flush`（外加启动时 `health` / `set_permission` / 关闭时 `close`）。VendorClient
+   只有 `recall`/`ingest`/`delete_all` 这些类型化方法时，第一句话就会抛
+   `AttributeError`；该异常不属于 `SidecarError`，会穿透 provider 的兜底逻辑，
+   把**正在进行中的会话**一起带走（表现为 `Failed to close the memory bridge`
+   → session 注销 → 门卫重新上锁 → LLM 生成被取消）。
+2. **记忆故障不得中断对话**。Provider 的每个方法都吞掉一切异常并降级为空上下文
+   （`_degrade` 记录 warning），这是 `provider.py` 的既有契约。
+
+其他要点：
+
+- 回合写入与 sidecar 一致：final turn 走 `session.SessionWriter`（去重 + 2s 防抖批处理，
+  状态文件 `{memory_root}/observed-turns.json`，两种模式共用）；prefetch 走 adapter 的
+  每会话 `PrefetchStream`（async，需要一个常驻事件循环）。
+- `health()` 会真正探测后端（`_ensure_backend()`），因此嵌入端点不可用时桌面端收到的
+  `memory.health` 是 `ok: false` + `backendError`，不再是无条件 `ok: true`。
+- Vendor 模式需要仓库目录树：`experiments/voicemem/` 提供 `adapter`/`session`/`prefetch`
+  这些 glue 模块（`vendor_client.py` 会临时加入 `sys.path`）。打包场景要么随包带上，
+  要么改回 sidecar 模式。
+- **依赖必须装进主 venv**（2026-09-12 修复）：vendor 模式在语音进程内建 mem0 + SQLite
+  向量库，所以 `sqlite-vec==0.1.6` 必须是主项目的运行时依赖（以前只在 sidecar venv 里
+  装，vendor 模式一读记忆就报 `the 'sqlite-vec' package is required`）。已加入
+  `pyproject.toml`（与 `mem0ai`/`sqlalchemy` 同组）。
+- **Vendor 源码要成套**：`voicemem_vendor/stream.py` 最初漏拷，prefetch 第一次调用就
+  `ModuleNotFoundError: ...voicemem_vendor.stream`（写路径和 health 都不会暴露它）。
+  已补齐，并由 `tests/test_memory_vendor_client.py` 的"vendoring completeness"用例兜住。
+- **`/embed` 路由必须复用 store 的模型**：`desktop/patches/qmd-embed-route.patch` 若调用
+  `getDefaultLlamaCpp()`（无 config）会退回到默认 HF 模型，导致每次记忆读取去下载/加载
+  另一个模型并卡住；正确做法是用 `store.internal.llm` 并从 `embedModelUri` 取模型名。
+  dev 树由 `npm run dev` 自动打补丁（`scripts/apply-qmd-patches.mjs`）。
+- 测试：`tests/test_memory_vendor_client.py`（真实 adapter + fake backend + 真实
+  SessionWriter，覆盖协议面、解锁门控、health 探测、close 落盘，以及 provider 遇到
+  残缺 client 时不断会话的回归用例）。
+
+---
+
 **创建时间**: 2025年1月11日  
 **作者**: AI Agent (Claude) + 用户协作
 

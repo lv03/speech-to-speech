@@ -1,8 +1,10 @@
-"""Experimental voicemem adapter — NOT part of the v1 runtime.
+"""Experimental voicemem adapter — glue for the vendored VoiceMem sources.
 
-Nothing under ``src/``, ``desktop/`` or ``gateway/`` imports this module, and
-``voicemem`` itself is imported lazily so the repository's own environment never
-needs the 112 packages it drags in (see ``INTEGRATION_NOTES.md``).
+One of the two boundaries that can drive VoiceMem: the sidecar
+(``sidecar.py``) talks to it over JSONL, and vendor mode imports it in-process
+from ``src/speech_to_speech/memory/vendor_client.py``. ``voicemem`` itself is
+imported lazily so the repository's own environment never needs the 112
+packages it drags in (see ``INTEGRATION_NOTES.md``).
 
 Fixed interfaces, as required by ``docs/kb-memory-integration-proposal.md`` §10::
 

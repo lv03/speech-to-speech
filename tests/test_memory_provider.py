@@ -219,3 +219,43 @@ def test_ready_backend_starts_normally(tmp_path):
     assert instance.start() is True
     assert instance.degraded_reason == ""
     instance.close()
+
+
+def test_missing_embed_route_names_the_patch(monkeypatch):
+    """A 404 from /embed means the QMD bundle lost its embed-route patch."""
+    from speech_to_speech.memory import embedder as embedder_module
+
+    class _Response:
+        status_code = 404
+
+    class _NotFound(Exception):
+        response = _Response()
+
+    class _Http:
+        def post(self, *args, **kwargs):
+            raise _NotFound("Not Found")
+
+    client = embedder_module.QmdEmbedder(base_url="http://[::1]:1")
+    monkeypatch.setattr(client, "_http", lambda: _Http())
+
+    with pytest.raises(embedder_module.EmbeddingUnavailableError) as caught:
+        client.embed_texts(["x"])
+
+    assert "qmd-embed-route.patch" in str(caught.value)
+
+
+def test_other_embed_failures_stay_terse(monkeypatch):
+    from speech_to_speech.memory import embedder as embedder_module
+
+    class _Http:
+        def post(self, *args, **kwargs):
+            raise ConnectionError("refused")
+
+    client = embedder_module.QmdEmbedder(base_url="http://[::1]:1")
+    monkeypatch.setattr(client, "_http", lambda: _Http())
+
+    with pytest.raises(embedder_module.EmbeddingUnavailableError) as caught:
+        client.embed_texts(["x"])
+
+    assert str(caught.value) == "QMD embed endpoint failed: ConnectionError"
+

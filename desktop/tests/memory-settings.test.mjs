@@ -27,8 +27,6 @@ test('memory env is injected only when enabled and consented', () => {
   const options = {
     baseEnv: {},
     gatewayUrl: 'http://127.0.0.1:3101',
-    memorySidecarPython: '/opt/voicemem/bin/python',
-    memorySidecarScript: '/opt/sidecar.py',
     memoryRoot: '/tmp/app-memory',
     memoryExtractionBaseUrl: 'https://api.deepseek.com',
     memoryExtractionModel: 'deepseek-v4-flash',
@@ -44,8 +42,9 @@ test('memory env is injected only when enabled and consented', () => {
 
   const both = buildVoiceEnvironment({ ...options, memoryEnabled: true, memoryCloudConsent: true })
   expect(both.S2S_MEMORY_BACKEND).toBe('voicemem')
-  expect(both.S2S_MEMORY_SIDECAR_PYTHON).toBe('/opt/voicemem/bin/python')
-  expect(both.S2S_MEMORY_SIDECAR_SCRIPT).toBe('/opt/sidecar.py')
+  // 源码集成后不再有 sidecar 路径：vendor 代码在语音进程内直接导入。
+  expect(both.S2S_MEMORY_SIDECAR_PYTHON).toBeUndefined()
+  expect(both.S2S_MEMORY_SIDECAR_SCRIPT).toBeUndefined()
   expect(both.S2S_MEMORY_ROOT).toBe('/tmp/app-memory')
   expect(both.S2S_MEMORY_BASE_URL).toBe('https://api.deepseek.com')
   // Embeddings always come from the QMD daemon; the backend name is always set
@@ -56,6 +55,22 @@ test('memory env is injected only when enabled and consented', () => {
   expect(both.S2S_MEMORY_MAX_CHARS).toBe('900')
   // mem0's vector backend is pinned to SQLite/sqlite-vec, not a user setting.
   expect(both.S2S_MEMORY_VECTOR_STORE).toBe('sqlite_vec')
+})
+
+test('memory stays off when the QMD embed endpoint is unavailable', () => {
+  // No embedder URL means the daemon never came up: the engine must run without
+  // memory instead of failing its config validation and dying at startup.
+  const env = buildVoiceEnvironment({
+    baseEnv: {},
+    gatewayUrl: 'http://127.0.0.1:3101',
+    memoryEnabled: true,
+    memoryCloudConsent: true,
+    memoryRoot: '/tmp/app-memory',
+    memoryExtractionBaseUrl: 'https://api.deepseek.com',
+  })
+
+  expect(env.S2S_MEMORY_BACKEND).toBeUndefined()
+  expect(env.S2S_MEMORY_EMBEDDER).toBeUndefined()
 })
 
 test('memory env from the parent environment is cleared when memory is off', () => {
@@ -89,8 +104,6 @@ test('settings round-trip the memory fields and reject out-of-range limits', asy
   settings.save({
     memoryEnabled: true,
     memoryCloudConsent: true,
-    memorySidecarPython: '  /opt/voicemem/bin/python  ',
-    memorySidecarScript: '/opt/sidecar.py',
     memoryExtractionBaseUrl: '  http://127.0.0.1:8080/v1  ',
     memoryExtractionModel: 'qwen3-8b',
     memoryMaxChars: 900,
@@ -99,8 +112,6 @@ test('settings round-trip the memory fields and reject out-of-range limits', asy
   expect(settings.get()).toMatchObject({
     memoryEnabled: true,
     memoryCloudConsent: true,
-    memorySidecarPython: '/opt/voicemem/bin/python',
-    memorySidecarScript: '/opt/sidecar.py',
     memoryExtractionBaseUrl: 'http://127.0.0.1:8080/v1',
     memoryExtractionModel: 'qwen3-8b',
     memoryMaxChars: 900,

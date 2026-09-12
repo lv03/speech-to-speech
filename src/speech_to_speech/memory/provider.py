@@ -1,8 +1,13 @@
-"""Fail-closed provider around the memory sidecar.
+"""Fail-closed provider around the memory backend.
 
-The voice loop calls this, never voicemem. Every method swallows sidecar
+The voice loop calls this, never voicemem. Every method swallows backend
 failures into a logged warning and a safe default (empty context, no injection),
 because a memory outage must never break a conversation.
+
+That contract is why the guards below catch broad exceptions rather than just
+``SidecarError``: a client that fails in a way nobody anticipated — as the
+vendor client did when its protocol surface was incomplete — must degrade
+memory, not tear down the live session.
 """
 
 from __future__ import annotations
@@ -14,8 +19,11 @@ from typing import Any
 
 from .config import MemoryConfig
 from .injection import DEFAULT_MAX_CHARS, InjectionDecision, build_injection
-from .sidecar_client import SidecarClient, SidecarError
-from .vendor_client import VendorClient, VendorClientError
+from .sidecar_client import SidecarClient
+from .vendor_client import VendorClient
+
+#: Either boundary: the sidecar child process, or the in-process vendor client.
+MemoryClient = SidecarClient | VendorClient
 
 logger = logging.getLogger(__name__)
 
@@ -31,8 +39,8 @@ class MemoryProvider:
         self,
         config: MemoryConfig,
         *,
-        client: SidecarClient | None = None,
-        client_factory: Callable[[], SidecarClient] | None = None,
+        client: MemoryClient | None = None,
+        client_factory: Callable[[], MemoryClient] | None = None,
     ) -> None:
         config.validate()
         self._config = config
@@ -74,7 +82,7 @@ class MemoryProvider:
                 return False
             self._degraded_reason = "" if health.get("ok") else str(health.get("warning") or "unhealthy")
             return bool(health.get("ok"))
-        except SidecarError as exc:
+        except Exception as exc:  # noqa: BLE001 - a memory outage must never raise
             self._degrade("start", exc)
             return False
 
@@ -85,7 +93,7 @@ class MemoryProvider:
             return
         try:
             self._ensure_client().set_permission(unlocked=self._unlocked)
-        except SidecarError as exc:
+        except Exception as exc:  # noqa: BLE001 - a memory outage must never raise
             self._degrade("set_permission", exc)
 
     def close(self) -> None:
@@ -96,8 +104,8 @@ class MemoryProvider:
         if self._client is not None:
             try:
                 self._client.close()
-            except SidecarError as exc:  # pragma: no cover - defensive
-                logger.warning("memory sidecar close failed: %s", exc)
+            except Exception as exc:  # noqa: BLE001 - close must never raise
+                logger.warning("memory backend close failed: %s", exc)
             finally:
                 self._client = None
         self._unlocked = False
@@ -135,7 +143,7 @@ class MemoryProvider:
         ]
         try:
             return self._ensure_client().request("observe", {"sessionId": session_id, "turns": payload})
-        except SidecarError as exc:
+        except Exception as exc:  # noqa: BLE001 - a memory outage must never raise
             self._degrade("observe", exc)
             return {"accepted": [], "rejected": [], "pendingTurns": 0}
 
@@ -148,7 +156,7 @@ class MemoryProvider:
                 "flush", params, timeout_ms=self._config.background_timeout_ms
             )
             return int(result.get("batches", 0))
-        except SidecarError as exc:
+        except Exception as exc:  # noqa: BLE001 - a memory outage must never raise
             self._degrade("flush", exc)
             return 0
 
@@ -157,7 +165,7 @@ class MemoryProvider:
             return {"ok": True, "backend": "off"}
         try:
             return self._ensure_client().health()
-        except SidecarError as exc:
+        except Exception as exc:  # noqa: BLE001 - a memory outage must never raise
             self._degrade("health", exc)
             return {"ok": False, "backend": "voicemem", "warning": self._degraded_reason}
 
@@ -181,20 +189,20 @@ class MemoryProvider:
             )
             self._degraded_reason = ""
             return str(result.get("context", ""))[: self._max_chars]
-        except SidecarError as exc:
+        except Exception as exc:  # noqa: BLE001 - a memory outage must never raise
             self._degrade(method, exc)
             return ""
 
     def _ensure_client(self):
-        """Return SidecarClient or VendorClient depending on mode."""
+        """Return the sidecar client or the in-process vendor client."""
         if self._client is None:
             self._client = self._client_factory()
         return self._client
 
     def _default_client_factory(self):
-        """Create appropriate client based on vendor mode."""
+        """Create the client the configured mode calls for."""
         if self._config.is_vendor_mode:
-            # 源码集成模式：直接使用 adapter
+            # Source-integrated mode: drive the adapter in this process.
             return VendorClient(
                 memory_root=str(self._config.memory_root),
                 extraction_base_url=str(self._config.extraction_base_url),
@@ -205,7 +213,7 @@ class MemoryProvider:
                 background_timeout_ms=self._config.background_timeout_ms,
             )
         else:
-            # Sidecar 模式（向后兼容）
+            # Sidecar mode (kept for installations that pin an isolated venv).
             assert self._config.sidecar_python and self._config.sidecar_script
             return SidecarClient(
                 self._config.sidecar_python,

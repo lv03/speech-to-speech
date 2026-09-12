@@ -69,6 +69,11 @@ dependencies = [
     # VoiceMem leftbrain dependencies (source integrated, no transformers conflict)
     "mem0ai>=0.1.0",
     "sqlalchemy>=2.0",
+    # mem0's vector backend is SQLite + this extension, and vendor mode runs it in
+    # this interpreter (the sidecar venv pinned it separately, see
+    # experiments/voicemem/provision.py). Same pin: the wheel bundles the native
+    # library per platform.
+    "sqlite-vec==0.1.6",
 ]
 
 [project.optional-dependencies]

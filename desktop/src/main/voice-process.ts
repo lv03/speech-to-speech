@@ -112,6 +112,10 @@ export function buildVoiceEnvironment(options: VoiceEnvironmentOptions): NodeJS.
   // otherwise show up in process listings and voice logs.
   for (const key of [
     'S2S_MEMORY_BACKEND',
+    // Vendor mode is chosen when no sidecar paths are present, so a stale value
+    // inherited from the shell would silently start a sidecar instead.
+    'S2S_MEMORY_SIDECAR_PYTHON',
+    'S2S_MEMORY_SIDECAR_SCRIPT',
     'S2S_MEMORY_ROOT',
     'S2S_MEMORY_BASE_URL',
     'S2S_MEMORY_MODEL',
@@ -122,7 +126,10 @@ export function buildVoiceEnvironment(options: VoiceEnvironmentOptions): NodeJS.
   ]) {
     delete env[key]
   }
-  if (options.memoryEnabled && options.memoryCloudConsent) {
+  // Memory needs the QMD daemon's /embed endpoint (there is no second embedder);
+  // without it the voice engine would get an unusable config and refuse to boot,
+  // so this session simply runs without memory.
+  if (options.memoryEnabled && options.memoryCloudConsent && options.memoryEmbedderBaseUrl) {
     env.S2S_MEMORY_BACKEND = 'voicemem'
     // 源码集成后不再需要 sidecar 进程，vendor 代码直接导入
     if (options.memoryRoot) env.S2S_MEMORY_ROOT = options.memoryRoot

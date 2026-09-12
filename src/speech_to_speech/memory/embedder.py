@@ -21,6 +21,22 @@ from typing import Any, Callable, Sequence
 DEFAULT_TIMEOUT_S = 30.0
 
 
+#: Added by ``desktop/patches/qmd-embed-route.patch``. When the daemon answers
+#: 404/405 the memory backend can only say "embeddings unavailable"; naming the
+#: patch turns that into something actionable (the route disappears whenever the
+#: QMD bundle is reinstalled without re-applying the patch).
+EMBED_ROUTE_HINT = (
+    "the daemon exposes no POST /embed route: apply desktop/patches/qmd-embed-route.patch "
+    "to the QMD bundle it runs from (desktop: `npm run prepare:qmd:dev`)"
+)
+
+
+def _status_hint(exc: BaseException) -> str:
+    """Name the likely fix when the embed route itself is missing."""
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    return f" — {EMBED_ROUTE_HINT}" if status in (404, 405) else ""
+
+
 class EmbeddingUnavailableError(RuntimeError):
     """Raised when the embedding endpoint cannot serve vectors."""
 
@@ -65,7 +81,9 @@ class QmdEmbedder:
             response.raise_for_status()
             payload = response.json()
         except Exception as exc:  # noqa: BLE001 - every failure is "unavailable"
-            raise EmbeddingUnavailableError(f"QMD embed endpoint failed: {type(exc).__name__}") from exc
+            raise EmbeddingUnavailableError(
+                f"QMD embed endpoint failed: {type(exc).__name__}{_status_hint(exc)}"
+            ) from exc
         rows = sorted(payload["data"], key=lambda row: row.get("index", 0))
         return [list(map(float, row["embedding"])) for row in rows]
 
@@ -130,4 +148,10 @@ class QmdEmbedder:
                 self._client = None
 
 
-__all__ = ["DEFAULT_TIMEOUT_S", "EmbeddingUnavailableError", "QmdEmbedder", "embed_cache_resolve"]
+__all__ = [
+    "DEFAULT_TIMEOUT_S",
+    "EMBED_ROUTE_HINT",
+    "EmbeddingUnavailableError",
+    "QmdEmbedder",
+    "embed_cache_resolve",
+]
