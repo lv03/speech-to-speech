@@ -59,6 +59,10 @@ npm run typecheck  # 类型检查
 按大小轮转（默认 5MB × 3 代）。以前这些只存在于终端滚动缓冲里，出了问题没法事后复盘。
 注意：开语音转写日志时（`--log_transcripts`）转写文本也会落进这个文件。
 
+QMD daemon 的**逐请求**日志（含每 5 秒一次的健康探活 `POST /mcp initialize`）只写进文件，
+不上终端：终端只留启动/退出/错误，以及异常慢（≥250ms）的探活。想查全部用
+`grep '\[qmd\]' logs/app.log`。
+
 记忆侧的后台 LLM 用量另有一份 `logs/memory-cost.jsonl`（每次抽取/标注的
 `prompt_tokens`/`completion_tokens`），用来核对"关思考"前后的开销；记忆抽取默认关思考，
 跟随设置里的推理等级（`none` = 关）。

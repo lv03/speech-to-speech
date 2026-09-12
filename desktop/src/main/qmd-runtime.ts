@@ -65,6 +65,8 @@ export interface QmdRuntimeOptions {
   startupTimeoutMs?: number
   /** Diagnostics sink; defaults to silence so tests stay quiet. */
   log?: (message: string) => void
+  /** Sink for the daemon's per-request lines; defaults to ``log``. */
+  logDaemon?: (message: string) => void
   killProcessGroup?: (pid: number, signal: NodeJS.Signals) => boolean
   killProcess?: (pid: number, signal: NodeJS.Signals) => void
   readProcessCommand?: (pid: number) => Promise<string | null>
@@ -76,6 +78,28 @@ export type QmdExitListener = (event: QmdExitEvent) => void
 
 const MCP_PROTOCOL_VERSION = '2025-06-18'
 const TERMINATE_GRACE_MS = 3000
+
+//: The desktop probes the daemon every 5s (`RuntimeManager.checkQmdHealth`), and
+//: the daemon logs one line per request. A healthy probe answers in ~5ms, so
+//: relaying it buries everything else; a *slow* probe is worth seeing.
+const SLOW_PROBE_MS = 250
+const DAEMON_PROBE_LINE = /^\d{2}:\d{2}:\d{2}\.\d{3} POST \/mcp initialize \((\d+)ms\)$/
+const DAEMON_REQUEST_LINE = /^\d{2}:\d{2}:\d{2}\.\d{3} (?:GET|POST) \//
+
+export type QmdDaemonLineKind = 'ignore' | 'request' | 'notable'
+
+/**
+ * How a relayed daemon line should be treated.
+ *
+ * - ``ignore``: a fast health probe (our own watchdog traffic).
+ * - ``request``: per-request chatter; useful in the log file, noise on screen.
+ * - ``notable``: startup, shutdown, errors and slow probes — show them.
+ */
+export function classifyQmdDaemonLine(line: string): QmdDaemonLineKind {
+  const probe = DAEMON_PROBE_LINE.exec(line)
+  if (probe) return Number(probe[1]) < SLOW_PROBE_MS ? 'ignore' : 'notable'
+  return DAEMON_REQUEST_LINE.test(line) ? 'request' : 'notable'
+}
 
 function spawnProcess(command: string, args: string[], options: Parameters<QmdProcessSpawner>[2]): ChildProcess {
   return spawn(command, args, options)
@@ -199,6 +223,7 @@ export class QmdRuntime {
   private readonly probe: (baseUrl: string, fetchImpl: typeof fetch) => Promise<boolean>
   private readonly startupTimeoutMs: number
   private readonly log: (message: string) => void
+  private readonly logDaemon: (message: string) => void
   private readonly killProcessGroup: (pid: number, signal: NodeJS.Signals) => boolean
   private readonly killProcess: (pid: number, signal: NodeJS.Signals) => void
   private readonly readProcessCommand: (pid: number) => Promise<string | null>
@@ -217,6 +242,7 @@ export class QmdRuntime {
     this.probe = options.probe ?? defaultProbe
     this.startupTimeoutMs = options.startupTimeoutMs ?? 10_000
     this.log = options.log ?? (() => undefined)
+    this.logDaemon = options.logDaemon ?? this.log
     this.killProcessGroup = options.killProcessGroup ?? defaultKillProcessGroup
     this.killProcess = options.killProcess ?? ((pid, signal) => { process.kill(pid, signal) })
     this.readProcessCommand = options.readProcessCommand ?? defaultReadProcessCommand
@@ -287,7 +313,12 @@ export class QmdRuntime {
     // embed route): relay it instead of discarding it.
     const relay = (chunk: Buffer): void => {
       for (const line of chunk.toString('utf8').split('\n')) {
-        if (line.trim()) this.log(`[qmd] ${line.trim()}`)
+        const trimmed = line.trim()
+        if (!trimmed) continue
+        const kind = classifyQmdDaemonLine(trimmed)
+        if (kind === 'ignore') continue
+        const sink = kind === 'request' ? this.logDaemon : this.log
+        sink(`[qmd] ${trimmed}`)
       }
     }
     child.stdout?.on('data', relay)

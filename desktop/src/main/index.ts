@@ -22,7 +22,7 @@ import { getIndexFingerprint, getRetrievalProfiles } from './retrieval-profile'
 import type { RuntimePaths } from './runtime-types'
 import { parseAndVerifyRuntimeManifest } from './runtime-manifest'
 import { EMBEDDED_RUNTIME_MANIFEST_PUBLIC_KEY_PEM } from './runtime-manifest-public-key'
-import { createLogFile, teeProcessOutput } from './log-file'
+import { createLogFile, teeProcessOutput, type LogFile } from './log-file'
 import { listSkins, skinDirectories, type SkinInfo } from './skin-catalog'
 import { isVoiceActivityState, shouldDelegateOrbSleepToVoice } from '../shared/visibility-policy.js'
 
@@ -889,11 +889,18 @@ if (process.argv.includes('--package-verify')) {
 // `[voice]`/`[gateway]` output and the QMD daemon's) into a file: the terminal
 // scrollback used to be the only copy, which made post-mortems impossible.
 // Guarded on `getPath` so a minimal Electron mock (see tests) stays importable.
+let appLog: LogFile | null = null
+
 function startAppLog(): void {
   if (typeof app.getPath !== 'function') return
-  const appLog = createLogFile({ directory: join(app.getPath('userData'), 'logs') })
+  appLog = createLogFile({ directory: join(app.getPath('userData'), 'logs') })
   teeProcessOutput(appLog)
   console.log(`[desktop] 日志文件：${appLog.path}`)
+}
+
+/** Daemon per-request chatter: keep it greppable in the file, off the console. */
+function knowledgeDaemonLog(message: string): void {
+  appLog?.write(`[desktop] ${message}`)
 }
 
 startAppLog()
@@ -939,6 +946,7 @@ app.whenReady().then(async () => {
     resourceRoot: qmdResourceRoot,
     dataRoot: app.getPath('userData'),
     log: knowledgeLog,
+    logDaemon: knowledgeDaemonLog,
   })
   const qmdClient = new QmdMcpClient({ endpoint: () => qmdRuntime.endpoint?.baseUrl ?? '' })
   runtimeManager = new RuntimeManager({

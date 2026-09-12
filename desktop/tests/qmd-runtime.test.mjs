@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from 'vitest'
 
-import { QmdRuntime } from '../src/main/qmd-runtime'
+import { QmdRuntime, classifyQmdDaemonLine } from '../src/main/qmd-runtime'
 
 async function createQmdResourceRoot() {
   const root = await mkdtemp(join(tmpdir(), 's2s-qmd-resource-'))
@@ -31,10 +31,16 @@ function createRuntime(options) {
 
 function fakeChild({ exited = false } = {}) {
   const listeners = []
+  const stdoutListeners = []
   const child = {
     exitCode: exited ? 1 : null,
     signalCode: null,
     killSignals: [],
+    stdout: { on: (event, listener) => { if (event === 'data') stdoutListeners.push(listener); return child.stdout } },
+    stderr: { on: () => child.stderr },
+    emitStdout(text) {
+      for (const listener of stdoutListeners) listener(Buffer.from(text, 'utf8'))
+    },
     once(event, listener) {
       if (event === 'exit') listeners.push(listener)
       return child
@@ -400,4 +406,53 @@ test('logs a daemon exit with its code and signal', async () => {
   child.emitExit()
 
   expect(lines.some((line) => line.includes('QMD daemon 退出'))).toBe(true)
+})
+
+// ── daemon log noise ────────────────────────────────────────────────────────
+
+test('classifies daemon lines so the 5s watchdog probe stays out of the way', () => {
+  // Our own health probe, every 5 seconds: not worth a line anywhere.
+  expect(classifyQmdDaemonLine('12:22:58.643 POST /mcp initialize (5ms)')).toBe('ignore')
+  // A slow probe is a signal, so it is shown.
+  expect(classifyQmdDaemonLine('12:22:58.643 POST /mcp initialize (900ms)')).toBe('notable')
+  // Real request chatter: file only.
+  expect(classifyQmdDaemonLine('12:23:01.100 POST /embed 7 texts (151ms)')).toBe('request')
+  expect(classifyQmdDaemonLine('12:23:02.100 GET /health (3ms)')).toBe('request')
+  // Startup, shutdown and errors are always shown.
+  expect(classifyQmdDaemonLine('QMD MCP server listening on http://::1:56750/mcp')).toBe('notable')
+  expect(classifyQmdDaemonLine('Error: ENOENT: no such file or directory')).toBe('notable')
+})
+
+test('relays daemon chatter to the daemon sink and the rest to the log sink', async () => {
+  const resourceRoot = await createQmdResourceRoot()
+  const dataRoot = await mkdtemp(join(tmpdir(), 's2s-qmd-data-'))
+  const child = fakeDaemonChild({ pid: 4248 })
+  const lines = []
+  const daemonLines = []
+  let spawnOptions
+  const runtime = createRuntime({
+    resourceRoot,
+    dataRoot,
+    portProvider: async () => 8336,
+    spawnProcess: (_command, _args, options) => {
+      spawnOptions = options
+      return child
+    },
+    fetch: HEALTHY_PROBE,
+    log: (line) => lines.push(line),
+    logDaemon: (line) => daemonLines.push(line),
+  })
+
+  await runtime.start()
+  // The fake child exposes the listeners the runtime attached.
+  child.emitStdout(
+    '12:22:58.643 POST /mcp initialize (5ms)\n' +
+      '12:23:01.100 POST /embed 7 texts (151ms)\n' +
+      'QMD MCP server listening on http://::1:8336/mcp\n',
+  )
+
+  expect(spawnOptions.detached).toBe(true)
+  expect(daemonLines).toEqual(['[qmd] 12:23:01.100 POST /embed 7 texts (151ms)'])
+  expect(lines).toContain('[qmd] QMD MCP server listening on http://::1:8336/mcp')
+  expect(lines.some((line) => line.includes('initialize'))).toBe(false)
 })
