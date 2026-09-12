@@ -22,6 +22,7 @@ import { getIndexFingerprint, getRetrievalProfiles } from './retrieval-profile'
 import type { RuntimePaths } from './runtime-types'
 import { parseAndVerifyRuntimeManifest } from './runtime-manifest'
 import { EMBEDDED_RUNTIME_MANIFEST_PUBLIC_KEY_PEM } from './runtime-manifest-public-key'
+import { createLogFile, teeProcessOutput } from './log-file'
 import { listSkins, skinDirectories, type SkinInfo } from './skin-catalog'
 import { isVoiceActivityState, shouldDelegateOrbSleepToVoice } from '../shared/visibility-policy.js'
 
@@ -883,6 +884,19 @@ if (process.argv.includes('--package-verify')) {
     process.exitCode = 1
   })
 } else {
+// Tee every line the app prints (its own `[desktop]` logs, the relayed
+// `[voice]`/`[gateway]` output and the QMD daemon's) into a file: the terminal
+// scrollback used to be the only copy, which made post-mortems impossible.
+// Guarded on `getPath` so a minimal Electron mock (see tests) stays importable.
+function startAppLog(): void {
+  if (typeof app.getPath !== 'function') return
+  const appLog = createLogFile({ directory: join(app.getPath('userData'), 'logs') })
+  teeProcessOutput(appLog)
+  console.log(`[desktop] 日志文件：${appLog.path}`)
+}
+
+startAppLog()
+
 app.whenReady().then(async () => {
   if (process.platform === 'darwin') {
     app.setActivationPolicy('accessory')

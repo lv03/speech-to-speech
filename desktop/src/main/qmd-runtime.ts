@@ -283,8 +283,15 @@ export class QmdRuntime {
       { cwd: this.resourceRoot, env: await this.environment(), stdio: ['ignore', 'pipe', 'pipe'], detached: true },
     )
     this.child = child
-    child.stdout?.on('data', () => undefined)
-    child.stderr?.on('data', () => undefined)
+    // The daemon explains its own failures (missing model, bad config, crashed
+    // embed route): relay it instead of discarding it.
+    const relay = (chunk: Buffer): void => {
+      for (const line of chunk.toString('utf8').split('\n')) {
+        if (line.trim()) this.log(`[qmd] ${line.trim()}`)
+      }
+    }
+    child.stdout?.on('data', relay)
+    child.stderr?.on('data', relay)
     child.once('exit', (code, signal) => {
       if (this.child === child) {
         this.child = null

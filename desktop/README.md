@@ -47,6 +47,18 @@ npm run typecheck  # 类型检查
 `prepare-qmd-resources.mjs` 应用到拷贝出来的 bundle。升级 QMD 前请读
 [`patches/README.md`](./patches/README.md) 里列出的三个依赖点。
 
+### 日志
+
+主进程会把**所有**输出同时写进一个文件（`[desktop]` 自己的行、转发的 `[voice]`/`[gateway]`
+行、以及 QMD daemon 的输出），启动时会打印路径：
+
+```
+~/Library/Application Support/speech-to-speech-desktop/logs/app.log
+```
+
+按大小轮转（默认 5MB × 3 代）。以前这些只存在于终端滚动缓冲里，出了问题没法事后复盘。
+注意：开语音转写日志时（`--log_transcripts`）转写文本也会落进这个文件。
+
 ## 目录结构
 
 ```
