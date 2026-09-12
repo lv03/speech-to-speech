@@ -126,6 +126,15 @@ class ModuleArguments:
             "(see speech_to_speech.security.wake_word for how variants are registered). Default is '你好，噜噜'."
         },
     )
+    wake_word_model_dir: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": "Directory holding an already-downloaded wake-word KWS model snapshot, for hosts that "
+            "cannot reach ModelScope. When unset, a complete snapshot is loaded from the local ModelScope "
+            "cache and the Hub is only contacted if nothing is cached. Also read from the "
+            "S2S_KWS_MODEL_DIR environment variable."
+        },
+    )
     enable_voiceprint: bool = field(
         default=False,
         metadata={

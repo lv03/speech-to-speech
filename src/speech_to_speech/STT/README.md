@@ -90,6 +90,14 @@ This document summarizes the Speech-to-Text (STT) implementations in the `STT/` 
     Paraformer, no char-spacing) on HuggingFace. Switching to `hub="hf"` (or passing
     `funasr/paraformer-zh` directly) would change the model and break the hotword
     spacing normalization.
+  - **Offline loading**: funasr resolves the alias through
+    `modelscope.snapshot_download`, which asks the Hub to list the repository's files
+    even when the snapshot is already cached. On a blocked `modelscope.cn` that costs
+    five connect timeouts and then fails to build the model at all
+    (`RuntimeError: model 'paraformer-zh' is not registered`). The handler therefore
+    maps the alias to its ModelScope repository and, when a complete snapshot is
+    cached, passes that directory as funasr's `model_path`; the Hub is only contacted
+    when nothing usable is cached.
 
 ### 7) Fun-ASR-Nano (`--stt fun-asr-nano`)
 

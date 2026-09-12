@@ -189,6 +189,7 @@ class PipelineGraph:
                 queue_out=gate_queue,
                 setup_kwargs={
                     "wake_word": module_kwargs.wake_word,
+                    "wake_word_model_dir": module_kwargs.wake_word_model_dir,
                     "security_timeout_s": module_kwargs.security_timeout_s,
                     "unlock_acknowledgment": module_kwargs.unlock_acknowledgment,
                 },

@@ -37,7 +37,7 @@ def test_paraformer_handlers_share_model_instance(monkeypatch):
     instances = []
 
     class _FakeAutoModel:
-        def __init__(self, model=None, device=None):
+        def __init__(self, model=None, device=None, **kwargs):
             self.model = model
             instances.append(self)
 
@@ -65,7 +65,7 @@ def test_paraformer_handlers_with_different_devices_do_not_share(monkeypatch):
     instances = []
 
     class _FakeAutoModel:
-        def __init__(self, model=None, device=None):
+        def __init__(self, model=None, device=None, **kwargs):
             instances.append(self)
 
         def generate(self, audio, **kwargs):

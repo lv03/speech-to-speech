@@ -18,12 +18,29 @@
 
 | 组件 | 引擎 | 模型 | 加载时机 |
 |---|---|---|---|
-| 唤醒词 | sherpa-onnx（`pip install sherpa-onnx`） | `pkufool/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01`（ModelScope，~15MB） | 服务启动时 |
-| 声纹 | funasr（已随 `[paraformer]` 安装） | `iic/speech_eres2netv2_sv_zh-cn_16k-common`（ModelScope，~100MB） | **服务启动时预热**（构建流水线阶段） |
+| 唤醒词 | sherpa-onnx（`pip install sherpa-onnx`） | `pkufool/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01`（ModelScope，~15MB） | 服务启动时（优先本地缓存） |
+| 声纹 | funasr（已随 `[paraformer]` 安装） | `iic/speech_eres2netv2_sv_zh-cn_16k-common`（ModelScope，~100MB） | 首次声纹验证时懒加载（优先本地缓存） |
 | 分句 SaT | wtpsplit | `sat-3l-sm` | **服务启动时预热**（避免重启后第一句对话变慢） |
 
 唤醒词检测不加载声纹模型；持续声纹门控加载一份 ERes2NetV2 验证器。声纹推理在每
 pipeline 的单 worker 线程上执行，音频接收不因模型推理而中断。
+
+### 1.1 模型来源：先本地缓存，再联网
+
+两个 ModelScope 模型都走「缓存优先」解析（`speech_to_speech.utils.modelscope_cache`）。原因：
+`modelscope.snapshot_download` 即使文件已全部落盘，也会先向 Hub 请求一次仓库文件列表；在
+`modelscope.cn` 不可达的机器上这一跳要烧掉 5 次连接超时，唤醒词模型取不到就直接把语音引擎
+进程带崩（`语音引擎提前退出（1）`）。
+
+- 解析顺序：显式目录（`--wake_word_model_dir` / `S2S_KWS_MODEL_DIR`）→ 本地 ModelScope 缓存里
+  文件齐全的快照 → 才联网下载。缓存根为 `$MODELSCOPE_CACHE` 与 `~/.cache/modelscope`，
+  新旧两种目录布局（`models/{owner}--{name}/snapshots/*`、`hub/models/{owner}/{name}/snapshots/*`）都会探测。
+- 快照必须文件齐全才算命中，半截缓存不会被交给模型加载器。
+- 声纹侧把缓存目录作为 `model_path` 传给 funasr，仓库 id 保持不变（funasr 用 id 查模型注册表）。
+
+完全离线的机器：在有网环境下载一次快照，拷贝过去后用 `--wake_word_model_dir`（或
+`S2S_KWS_MODEL_DIR`）指过去即可；没有任何缓存且 Hub 不可达时，唤醒词门卫会**带着可执行的
+报错信息启动失败**，而不是静默放行音频。
 
 ## 2. 注册声纹（CLI，麦克风）
 
@@ -66,6 +83,7 @@ speech-to-speech serve \
 |---|---|---|
 | `--enable_wake_word` | off | 唤醒词解锁（纯检测，不验证声纹）；不开启时麦克风直通 VAD |
 | `--wake_word` | `你好，噜噜` | 唤醒词显示文本 |
+| `--wake_word_model_dir` | 自动 | 已下载好的 KWS 快照目录（等价环境变量 `S2S_KWS_MODEL_DIR`）；不设时先用本地 ModelScope 缓存，缓存缺失才联网 |
 | `--enable_voiceprint` | off | 持续声纹门控；与 `--enable_wake_word` 相互独立，要求档案为自然语音注册 |
 | `--voiceprint_enrollment` | `~/.cache/speech_to_speech/voiceprint/default.npz` | 声纹档案路径 |
 | `--voiceprint_threshold` | `0.75` | cosine 相似度阈值（0,1]，越高越严格；上线值应从自有 target/non-target/overlap 录音中校准 |

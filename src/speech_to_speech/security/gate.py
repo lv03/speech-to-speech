@@ -36,6 +36,7 @@ class SecurityGateHandler(BaseHandler[VADIn, VADIn]):
         self,
         wake_word: str = DEFAULT_WAKE_WORD,
         wake_word_variants: tuple[str, ...] | None = None,
+        wake_word_model_dir: str | None = None,
         security_timeout_s: float = 60.0,
         unlock_acknowledgment: str = "",
         num_threads: int = 2,
@@ -53,6 +54,8 @@ class SecurityGateHandler(BaseHandler[VADIn, VADIn]):
         detector_kwargs: dict[str, Any] = {"wake_word": wake_word, "num_threads": num_threads}
         if wake_word_variants:
             detector_kwargs["variants"] = wake_word_variants
+        if wake_word_model_dir:
+            detector_kwargs["model_dir"] = wake_word_model_dir
         self._detector = WakeWordDetector(**detector_kwargs)
 
         self._idle_since: float | None = None

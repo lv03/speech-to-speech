@@ -7,6 +7,13 @@ over several takes) plus the metadata needed to reproduce verification. A
 threshold; with enrollment and verification both using the wake word, the
 same-speaker score sits near 1.0 and impostors score well below the default
 0.75 threshold.
+
+funasr resolves a repository id through ``modelscope.snapshot_download``, which
+asks the Hub to list the repository's files even when the snapshot is already
+cached. A cached model is therefore loaded from its local snapshot directory
+(``model_path``), so an unreachable ``modelscope.cn`` cannot break verification
+at the first spoken utterance; see
+``speech_to_speech.utils.modelscope_cache``.
 """
 
 from __future__ import annotations
@@ -20,11 +27,17 @@ from typing import Any
 
 import numpy as np
 
+from speech_to_speech.utils.modelscope_cache import find_cached_snapshot
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_MODEL = "iic/speech_eres2netv2_sv_zh-cn_16k-common"
 SAMPLE_RATE = 16000
 DEFAULT_WAKE_WORD = "你好，噜噜"
+
+#: Files a usable ERes2NetV2 snapshot must contain: funasr reads the model
+#: configuration from ``configuration.json`` and the weights named inside it.
+VOICEPRINT_MODEL_FILES = ("configuration.json", "pretrained_eres2netv2.ckpt")
 
 PROFILE_SCHEMA_VERSION = 2
 CONVERSATION_ENROLLMENT_PROTOCOL = "conversation_v1"
@@ -126,6 +139,17 @@ class Voiceprint:
         self.model_name = model_name
         self._model: Any = None
 
+    def _cached_snapshot_path(self) -> Path | None:
+        """Local snapshot of ``model_name``, when one is completely cached.
+
+        Repository ids only: values that are already filesystem paths are left
+        alone, and ids with nothing complete cached stay with funasr so it can
+        download them the usual way.
+        """
+        if "/" not in self.model_name or Path(self.model_name).expanduser().exists():
+            return None
+        return find_cached_snapshot(self.model_name, VOICEPRINT_MODEL_FILES)
+
     @property
     def model(self) -> Any:
         if self._model is None:
@@ -136,8 +160,24 @@ class Voiceprint:
                     "Voiceprint verification requires funasr. Install it with "
                     "`pip install speech-to-speech[paraformer]`."
                 ) from exc
-            logger.info("Loading voiceprint model: %s", self.model_name)
-            self._model = AutoModel(model=self.model_name, disable_update=True, disable_pbar=True)
+            # funasr resolves a repository id through ModelScope's file listing
+            # even when the snapshot is already cached, so a blocked
+            # modelscope.cn costs minutes of timeouts per load and leaves the
+            # model unregistered. Handing the cached directory over as
+            # ``model_path`` skips the download while keeping the id, which
+            # funasr needs for its model-registry lookup.
+            kwargs: dict[str, Any] = {
+                "model": self.model_name,
+                "disable_update": True,
+                "disable_pbar": True,
+            }
+            cached = self._cached_snapshot_path()
+            if cached is not None:
+                logger.info("Voiceprint model: using cached snapshot at %s", cached)
+                kwargs["model_path"] = str(cached)
+            else:
+                logger.info("Voiceprint model: no complete cached snapshot, downloading %s", self.model_name)
+            self._model = AutoModel(**kwargs)
             logger.info("Voiceprint model loaded")
         return self._model
 

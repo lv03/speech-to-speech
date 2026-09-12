@@ -118,8 +118,15 @@ def test_chattts_import_does_not_call_basic_config(monkeypatch: pytest.MonkeyPat
 def test_paraformer_setup_logs_model_name_instead_of_printing(
     caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import speech_to_speech.STT.paraformer_handler as paraformer_module
     from speech_to_speech.STT.paraformer_handler import ParaformerSTTHandler
+    from speech_to_speech.utils.model_registry import reset_shared_models
 
+    # This test is about logging, not model resolution: pin the cache probe so
+    # the expected AutoModel kwargs do not depend on the host's ModelScope cache,
+    # and start from a clean registry so no earlier model is reused.
+    reset_shared_models()
+    monkeypatch.setattr(paraformer_module, "find_cached_snapshot", lambda *args, **kwargs: None)
     fake_model = MagicMock()
     fake_model.generate.return_value = [{"text": "warmup"}]
     fake_auto_model = MagicMock(return_value=fake_model)

@@ -694,7 +694,7 @@ See [ModuleArguments](./src/speech_to_speech/arguments_classes/module_arguments.
 - TTS implementation (`--tts`)
 - logging level
 - realtime pipeline pool size (`--num_pipelines`)
-- security gate: `--enable_wake_word`, `--wake_word`, `--enable_voiceprint`, `--voiceprint_enrollment`, `--voiceprint_threshold`, `--security_timeout_s`, `--unlock_acknowledgment` (see [Security gate](./src/speech_to_speech/security/README.md))
+- security gate: `--enable_wake_word`, `--wake_word`, `--wake_word_model_dir`, `--enable_voiceprint`, `--voiceprint_enrollment`, `--voiceprint_threshold`, `--security_timeout_s`, `--unlock_acknowledgment` (see [Security gate](./src/speech_to_speech/security/README.md))
 
 ### VAD Parameters
 

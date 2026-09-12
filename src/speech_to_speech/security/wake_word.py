@@ -14,22 +14,45 @@ is not recognised reliably, while ``lù`` is.
 On detection, ``process`` returns the wake word's audio segment (cropped from a
 rolling buffer using the decoder's token timestamps) so the caller can run
 speaker verification on exactly the wake word, not on surrounding speech.
+
+The model is resolved offline first: an already-downloaded snapshot is loaded
+straight from the ModelScope cache, and the Hub is only contacted when nothing
+complete is cached. See ``speech_to_speech.utils.modelscope_cache`` for why
+that matters — asking the Hub to list the repository on every start turns an
+unreachable ``modelscope.cn`` into a dead voice engine.
 """
 
 from __future__ import annotations
 
 import logging
+import os
 from collections import deque
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+from speech_to_speech.utils.modelscope_cache import find_cached_snapshot, missing_files
+
 logger = logging.getLogger(__name__)
 
 KWS_MODEL_ID = "pkufool/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01"
 SAMPLE_RATE = 16000
 DEFAULT_WAKE_WORD = "你好，噜噜"
+
+#: Files a usable snapshot must contain; a directory missing any of them cannot
+#: build a KeywordSpotter, so it is never treated as a cache hit.
+KWS_MODEL_FILES = (
+    "tokens.txt",
+    "encoder-epoch-12-avg-2-chunk-16-left-64.onnx",
+    "decoder-epoch-12-avg-2-chunk-16-left-64.onnx",
+    "joiner-epoch-12-avg-2-chunk-16-left-64.onnx",
+    "keywords.txt",
+)
+
+#: Escape hatch for hosts that cannot reach ModelScope at all: point this at an
+#: already-downloaded model directory instead of downloading one.
+MODEL_DIR_ENV = "S2S_KWS_MODEL_DIR"
 
 # All tone variants of the trailing "lu lu". Registering every variant makes
 # the detector fire however the speaker pronounces the word; the model only
@@ -120,13 +143,55 @@ def crop_last_speech_burst(
     return crop
 
 
-def _resolve_model_dir() -> Path:
-    """Locate the KWS model snapshot, downloading it on first use."""
+def _resolve_model_dir(model_dir: str | Path | None = None) -> Path:
+    """Locate the KWS model snapshot, preferring whatever is already on disk.
+
+    Resolution order: explicit directory (argument or ``S2S_KWS_MODEL_DIR``),
+    then a complete snapshot in the local ModelScope cache, and only then a
+    download. ``snapshot_download`` lists the repository's files over the
+    network before it returns, so calling it against an already-cached model
+    both stalls startup and — with ``modelscope.cn`` unreachable — fails
+    outright, which is precisely how the wake-word gate used to take the voice
+    engine down with it.
+    """
+    explicit = model_dir or os.environ.get(MODEL_DIR_ENV)
+    if explicit:
+        path = Path(explicit).expanduser()
+        absent = missing_files(path, KWS_MODEL_FILES)
+        if absent:
+            raise RuntimeError(
+                f"Wake word model directory {path} is not a {KWS_MODEL_ID} snapshot: "
+                f"missing {', '.join(absent)}."
+            )
+        logger.info("Wake word model: using %s", path)
+        return path
+
+    cached = find_cached_snapshot(KWS_MODEL_ID, KWS_MODEL_FILES)
+    if cached is not None:
+        logger.info("Wake word model: using cached snapshot at %s", cached)
+        return cached
+
     try:
         from modelscope import snapshot_download
     except ImportError as exc:  # pragma: no cover
         raise ImportError("Wake word detection requires modelscope. Install it with `pip install modelscope`.") from exc
-    return Path(snapshot_download(KWS_MODEL_ID))
+
+    try:
+        downloaded = Path(snapshot_download(KWS_MODEL_ID))
+    except Exception as exc:  # noqa: BLE001 - reported with the way out of it
+        raise RuntimeError(
+            f"Wake word model {KWS_MODEL_ID} is not in the local ModelScope cache and could not be "
+            f"downloaded ({exc}). Download it once on a networked host, or point {MODEL_DIR_ENV} "
+            f"(or --wake_word_model_dir) at an existing snapshot directory."
+        ) from exc
+
+    absent = missing_files(downloaded, KWS_MODEL_FILES)
+    if absent:
+        raise RuntimeError(
+            f"Downloaded snapshot {downloaded} is missing {', '.join(absent)}; the download is incomplete."
+        )
+    logger.info("Wake word model: downloaded to %s", downloaded)
+    return downloaded
 
 
 class WakeWordDetector:
@@ -142,7 +207,7 @@ class WakeWordDetector:
         import sherpa_onnx
 
         self.wake_word = wake_word
-        self._model_dir = Path(model_dir) if model_dir else _resolve_model_dir()
+        self._model_dir = _resolve_model_dir(model_dir)
         keyword_spec = "/".join(f"{variant} @{wake_word}" for variant in variants)
         self._kws = sherpa_onnx.KeywordSpotter(
             tokens=str(self._model_dir / "tokens.txt"),

@@ -13,6 +13,7 @@ from speech_to_speech.pipeline.handler_types import STTIn, STTOut
 from speech_to_speech.pipeline.messages import PartialTranscription, Transcription
 from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
 from speech_to_speech.utils.model_registry import canonical_device, get_shared_model
+from speech_to_speech.utils.modelscope_cache import find_cached_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +21,41 @@ console = Console()
 
 # SEACO-Paraformer spaces out Chinese characters but keeps non-CJK runs intact.
 _CJK_ONLY_RE = re.compile(r"^[\u4e00-\u9fff]+$")
+
+#: Files a usable paraformer snapshot must contain: ``configuration.json`` names
+#: the weights and config to load, ``config.yaml`` the model class funasr
+#: instantiates, and ``model.pt`` holds the weights themselves.
+PARAFORMER_MODEL_FILES = ("configuration.json", "config.yaml", "model.pt")
+
+
+def _modelscope_repo_id(model_name: str) -> str:
+    """ModelScope repository that a funasr model alias such as ``paraformer-zh`` maps to."""
+    try:
+        from funasr.download.name_maps_from_hub import name_maps_ms
+    except ImportError:  # pragma: no cover - only on partial funasr installs
+        return model_name
+    return str(name_maps_ms.get(model_name, model_name))
+
+
+def _cached_model_path(model_name: str) -> dict[str, str]:
+    """funasr kwargs pinning a cached snapshot, so no Hub listing happens.
+
+    funasr resolves a model name through ``modelscope.snapshot_download``, which
+    asks the Hub to list the repository's files even when the snapshot is
+    already on disk. On a blocked ``modelscope.cn`` that spends five connection
+    timeouts before failing to load the model at all, so a cached snapshot is
+    handed over as ``model_path``: funasr then reads ``configuration.json`` from
+    disk and never contacts the Hub.
+    """
+    repo_id = _modelscope_repo_id(model_name)
+    if "/" not in repo_id:
+        return {}
+    cached = find_cached_snapshot(repo_id, PARAFORMER_MODEL_FILES)
+    if cached is None:
+        logger.info("Paraformer STT %s: no complete cached snapshot, leaving resolution to funasr", repo_id)
+        return {}
+    logger.info("Paraformer STT: using cached snapshot at %s", cached)
+    return {"model_path": str(cached)}
 
 
 def _space_each(text: str) -> str:
@@ -64,9 +100,10 @@ class ParaformerSTTHandler(BaseSTTHandler):
                 "Paraformer STT requires the optional 'paraformer' extra. "
                 "Install it with `pip install speech-to-speech[paraformer]`."
             ) from exc
+        cached_kwargs = _cached_model_path(model_name)
         self._shared = get_shared_model(
             ("stt", "paraformer", model_name, canonical_device(device)),
-            lambda: AutoModel(model=model_name, device=device),
+            lambda: AutoModel(model=model_name, device=device, **cached_kwargs),
         )
         self.model = self._shared.load()
         self.warmup()
