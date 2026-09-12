@@ -11,7 +11,7 @@ from speech_to_speech.memory.voicemem_vendor.utils.audio.emotion.memory_store im
 from speech_to_speech.memory.voicemem_vendor.utils.audio.emotion.types import EmotionAttribution, VAD
 from speech_to_speech.memory.voicemem_vendor.utils.fusion.config import FusionConfig
 from speech_to_speech.memory.voicemem_vendor.utils.fusion.types import RightMemoryHit
-from speech_to_speech.memory.voicemem_vendor.llm_config import resolve_api_key, resolve_model
+from speech_to_speech.memory.voicemem_vendor.llm_config import create_chat_completion, resolve_api_key, resolve_model
 
 
 @runtime_checkable
@@ -105,7 +105,7 @@ class OpenAIRightChannelRelevanceFilter:
             f"Historical anomaly attributions:\n{_format_candidates(candidates)}"
         )
         client = OpenAI(api_key=api_key)
-        resp = client.chat.completions.create(
+        resp = create_chat_completion(client, base_url=None,
             model=self._resolved_model(),
             messages=[
                 {"role": "system", "content": system},

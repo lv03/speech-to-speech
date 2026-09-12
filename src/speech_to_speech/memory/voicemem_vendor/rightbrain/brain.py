@@ -29,7 +29,7 @@ import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
-from speech_to_speech.memory.voicemem_vendor.llm_config import resolve_api_key, resolve_model
+from speech_to_speech.memory.voicemem_vendor.llm_config import create_chat_completion, resolve_api_key, resolve_model
 
 
 # ── 结果容器 ───────────────────────────────────────────────────────────────────
@@ -878,7 +878,7 @@ Keep each text field at most {n} characters and write it in English."""}
                 base_url=self._base_url,
                 timeout=60.0,
             )
-            resp = client.chat.completions.create(
+            resp = create_chat_completion(client, base_url=self._base_url,
                 model=resolve_model(),
                 messages=[
                     {"role": "system", "content": (

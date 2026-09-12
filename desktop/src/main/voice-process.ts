@@ -72,6 +72,8 @@ export interface VoiceOptions {
   memoryCloudConsent?: boolean
   /** app-private 记忆目录 */
   memoryRoot?: string
+  /** 记忆抽取的 token 用量 jsonl（可选；桌面写到 logs/ 下） */
+  memoryCostLogPath?: string
   /** 事实抽取端点（启用记忆时必填） */
   memoryExtractionBaseUrl?: string
   /** 事实抽取模型 */
@@ -95,6 +97,9 @@ export interface VoiceEnvironmentOptions {
   memoryExtractionModel?: string
   memoryEmbedderBaseUrl?: string
   memoryMaxChars?: number
+  memoryCostLogPath?: string
+  /** 与语音侧同源：none 表示关思考，记忆抽取也照做 */
+  memoryDisableThinking?: boolean
 }
 
 /** Build the child-only environment without putting knowledge credentials in argv. */
@@ -123,6 +128,8 @@ export function buildVoiceEnvironment(options: VoiceEnvironmentOptions): NodeJS.
     'S2S_MEMORY_EMBEDDER_BASE_URL',
     'S2S_MEMORY_VECTOR_STORE',
     'S2S_MEMORY_MAX_CHARS',
+    'S2S_MEMORY_DISABLE_THINKING',
+    'COST_LOG_PATH',
   ]) {
     delete env[key]
   }
@@ -145,6 +152,11 @@ export function buildVoiceEnvironment(options: VoiceEnvironmentOptions): NodeJS.
     // running the sidecar by hand with S2S_MEMORY_VECTOR_STORE=qdrant).
     env.S2S_MEMORY_VECTOR_STORE = 'sqlite_vec'
     if (options.memoryMaxChars) env.S2S_MEMORY_MAX_CHARS = String(options.memoryMaxChars)
+    // 抽取/标注这类后台调用只需要 JSON：跟着语音侧的推理等级走（none = 关思考），
+    // 否则它们会带着默认思考跑，慢且贵。显式置 0/1，避免继承 shell 里的旧值。
+    env.S2S_MEMORY_DISABLE_THINKING = options.memoryDisableThinking === false ? '0' : '1'
+    // 每次抽取的 token 用量写成 jsonl，方便对比开关前后的开销。
+    if (options.memoryCostLogPath) env.COST_LOG_PATH = options.memoryCostLogPath
   }
   return env
 }
@@ -174,6 +186,8 @@ export class EmbeddedVoice {
   private readonly memoryExtractionModel: string
   private readonly memoryEmbedderBaseUrl: string
   private readonly memoryMaxChars: number
+  private readonly memoryCostLogPath: string
+  private readonly memoryDisableThinking: boolean
   private readonly startupTimeoutMs: number
   private readonly printJson: boolean
   private readonly onEvent: ((event: Record<string, unknown>) => void) | undefined
@@ -212,6 +226,8 @@ export class EmbeddedVoice {
     this.memoryExtractionModel = options.memoryExtractionModel || ''
     this.memoryEmbedderBaseUrl = options.memoryEmbedderBaseUrl || ''
     this.memoryMaxChars = Number(options.memoryMaxChars) || 1200
+    this.memoryCostLogPath = options.memoryCostLogPath || ''
+    this.memoryDisableThinking = (options.llmReasoningEffort ?? 'none') === 'none'
     this.startupTimeoutMs = options.startupTimeoutMs ?? 300_000
     this.printJson = options.printJson ?? true
     this.onEvent = options.onEvent
@@ -355,6 +371,8 @@ export class EmbeddedVoice {
       memoryExtractionModel: this.memoryExtractionModel,
       memoryEmbedderBaseUrl: this.memoryEmbedderBaseUrl,
       memoryMaxChars: this.memoryMaxChars,
+      memoryCostLogPath: this.memoryCostLogPath,
+      memoryDisableThinking: this.memoryDisableThinking,
       llmApiKey: this.llmApiKey,
     })
 

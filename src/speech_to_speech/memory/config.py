@@ -94,8 +94,13 @@ class MemoryConfig:
         """Environment for the sidecar process (inherits ours, then overrides)."""
         merged = dict(os.environ)
         merged.update({str(key): str(value) for key, value in self.env.items()})
-        # mem0 defaults telemetry to on and posts to us.i.posthog.com.
-        merged.setdefault("MEM0_TELEMETRY", "false")
+        # mem0 defaults telemetry to on and posts to us.i.posthog.com. Its own
+        # import already writes a capitalised "False" into os.environ, so this has
+        # to override rather than setdefault: the child must see the canonical
+        # lowercase value the rest of the code and tests expect. An explicit
+        # entry in ``env`` still wins.
+        if "MEM0_TELEMETRY" not in self.env:
+            merged["MEM0_TELEMETRY"] = "false"
         merged.setdefault("VOICEMEM_MEMORY_LANGUAGE", "zh")
         # The extraction endpoint is scoped to the sidecar child only: exporting
         # OPENAI_BASE_URL in the voice process could redirect other components.

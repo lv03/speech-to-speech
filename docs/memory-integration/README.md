@@ -164,6 +164,15 @@
   去掉并告警，而不是让之后每一轮都撞 "Cannot generate a response while function call
   outputs are pending."（旧行为 = 一段会话彻底哑掉）。迟到很久的输出会被拒为
   `invalid_conversation_item` 错误事件（不致命）。
+- **后台 LLM 默认关思考（2026-09-12 修复）**：抽取 / 标注 / 槽位分类 / 摘要 / 内心 OS /
+  记忆清洁这些调用只需要 JSON 或短文本，原来一个思考参数都没传（语音链路反而传了
+  `--responses_api_disable_thinking`）。现在 vendored 侧统一走
+  `llm_config.create_chat_completion()`：默认发
+  `extra_body={"chat_template_kwargs": {"enable_thinking": False}}`（与语音链路同款手法），
+  端点不认该字段时按错误信息点名回退一次（关思考不该把抽取打挂）。
+  开关：`S2S_MEMORY_DISABLE_THINKING=0` 打开思考；桌面按 `llmReasoningEffort`
+  自动传（`none` → 关），并设 `COST_LOG_PATH` 把每步 token 用量写到
+  `logs/memory-cost.jsonl`，方便对比开关前后的开销。
 - **`/embed` 路由必须复用 store 的模型**：`desktop/patches/qmd-embed-route.patch` 若调用
   `getDefaultLlamaCpp()`（无 config）会退回到默认 HF 模型，导致每次记忆读取去下载/加载
   另一个模型并卡住；正确做法是用 `store.internal.llm` 并从 `embedModelUri` 取模型名。

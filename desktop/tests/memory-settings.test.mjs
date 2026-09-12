@@ -57,6 +57,46 @@ test('memory env is injected only when enabled and consented', () => {
   expect(both.S2S_MEMORY_VECTOR_STORE).toBe('sqlite_vec')
 })
 
+test('memory extraction follows the voice reasoning setting', () => {
+  const base = {
+    baseEnv: {},
+    gatewayUrl: 'http://127.0.0.1:3101',
+    memoryEnabled: true,
+    memoryCloudConsent: true,
+    memoryRoot: '/tmp/app-memory',
+    memoryExtractionBaseUrl: 'https://api.deepseek.com',
+    memoryEmbedderBaseUrl: 'http://[::1]:4123',
+    memoryCostLogPath: '/tmp/logs/memory-cost.jsonl',
+  }
+
+  // llmReasoningEffort 'none' (the default) => extraction must not think either.
+  const thinkingOff = buildVoiceEnvironment(base)
+  expect(thinkingOff.S2S_MEMORY_DISABLE_THINKING).toBe('1')
+  expect(thinkingOff.COST_LOG_PATH).toBe('/tmp/logs/memory-cost.jsonl')
+
+  const thinkingOn = buildVoiceEnvironment({ ...base, memoryDisableThinking: false })
+  expect(thinkingOn.S2S_MEMORY_DISABLE_THINKING).toBe('0')
+})
+
+test('stale thinking and cost-log settings never leak from the parent environment', () => {
+  const env = buildVoiceEnvironment({
+    baseEnv: {
+      S2S_MEMORY_BACKEND: 'voicemem',
+      S2S_MEMORY_DISABLE_THINKING: '0',
+      COST_LOG_PATH: '/stale/cost.jsonl',
+    },
+    gatewayUrl: 'http://127.0.0.1:3101',
+    memoryEnabled: true,
+    memoryCloudConsent: true,
+    memoryRoot: '/tmp/app-memory',
+    memoryExtractionBaseUrl: 'https://api.deepseek.com',
+    memoryEmbedderBaseUrl: 'http://[::1]:4123',
+  })
+
+  expect(env.S2S_MEMORY_DISABLE_THINKING).toBe('1')
+  expect(env.COST_LOG_PATH).toBeUndefined()
+})
+
 test('memory stays off when the QMD embed endpoint is unavailable', () => {
   // No embedder URL means the daemon never came up: the engine must run without
   // memory instead of failing its config validation and dying at startup.

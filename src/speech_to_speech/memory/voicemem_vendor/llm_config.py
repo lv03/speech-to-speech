@@ -52,6 +52,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from typing import Any
 
 #: 角色默认值为 None 表示"跟随 chat"。
 _FOLLOW_CHAT = None
@@ -173,6 +174,91 @@ def resolve_base_url(explicit: str | None = None) -> str | None:
     另一半仍打真 OpenAI——比名字不好看糟糕得多。
     """
     return explicit or os.environ.get("OPENAI_BASE_URL") or None
+
+
+#: 记忆侧的后台 LLM（抽取 / 标注 / 槽位分类 / 摘要 / 内心 OS / 记忆清洁）只需要 JSON 或
+#: 短文本，让它们思考只会更慢更贵。默认关掉，手法与语音链路对同一端点的做法一致
+#: （见 ``LLM/base_openai_compatible_language_model._build_extra_body``）。
+#: 置 ``0`` 可打开（例如换成必须思考的模型）。
+DISABLE_THINKING_ENV = "S2S_MEMORY_DISABLE_THINKING"
+
+#: 记忆侧自己的端点变量（桌面就是这么传的）。没有 ``OPENAI_BASE_URL`` 时用它判断厂商。
+MEMORY_BASE_URL_ENV = "S2S_MEMORY_BASE_URL"
+
+_OFFICIAL_OPENAI_BASE_URL = "https://api.openai.com/v1"
+_FALSY = {"", "0", "false", "no", "off"}
+
+
+def thinking_disabled(explicit: bool | None = None) -> bool:
+    """后台 LLM 是否关思考：显式参数 → ``S2S_MEMORY_DISABLE_THINKING`` → 默认关。"""
+    if explicit is not None:
+        return bool(explicit)
+    raw = os.environ.get(DISABLE_THINKING_ENV)
+    if raw is None:
+        return True
+    return raw.strip().lower() not in _FALSY
+
+
+def is_official_openai(base_url: str | None) -> bool:
+    """官方 OpenAI 端点不接受这套 provider 专用的 ``extra_body`` 字段。"""
+    if not base_url:
+        return False
+    return base_url.rstrip("/") == _OFFICIAL_OPENAI_BASE_URL
+
+
+def _effective_base_url(explicit: str | None = None) -> str | None:
+    return explicit or resolve_base_url() or os.environ.get(MEMORY_BASE_URL_ENV) or None
+
+
+def thinking_kwargs(base_url: str | None = None, *, explicit: bool | None = None) -> dict[str, Any]:
+    """给 ``chat.completions.create`` 用的关思考载荷；不需要时返回空 dict。
+
+    端点未知或指向官方 OpenAI 时返回空（那条路会直接拒掉这个字段）。
+    """
+    if not thinking_disabled(explicit):
+        return {}
+    resolved = _effective_base_url(base_url)
+    if resolved is None or is_official_openai(resolved):
+        return {}
+    return {"extra_body": {"chat_template_kwargs": {"enable_thinking": False}}}
+
+
+def _rejects_thinking_payload(exc: BaseException) -> bool:
+    """错误信息是否在抱怨我们多传的那个字段（而不是别的问题）。"""
+    text = str(exc).lower()
+    return "chat_template_kwargs" in text or "enable_thinking" in text
+
+
+def create_chat_completion(
+    client: Any,
+    *,
+    base_url: str | None = None,
+    explicit: bool | None = None,
+    **kwargs: Any,
+) -> Any:
+    """``client.chat.completions.create``，默认带上关思考的载荷。
+
+    不同供应商对手法敏感（有的认 ``chat_template_kwargs.enable_thinking``，有的要
+    ``reasoning_effort``，官方 OpenAI 两者都不认），所以只有错误信息点名该字段时
+    才去掉它重试一次：关思考不该把抽取本身打挂。
+    """
+    payload = thinking_kwargs(base_url, explicit=explicit)
+    if not payload:
+        return client.chat.completions.create(**kwargs)
+    merged = dict(kwargs)
+    extra = payload.get("extra_body")
+    existing = merged.get("extra_body")
+    if isinstance(existing, dict) and isinstance(extra, dict):
+        merged["extra_body"] = {**existing, **extra}
+    else:
+        merged.update(payload)
+    try:
+        return client.chat.completions.create(**merged)
+    except Exception as exc:  # noqa: BLE001 - 只对"认不出该字段"的报错回退
+        if not _rejects_thinking_payload(exc):
+            raise
+        print(f"[llm_config] 端点不接受关思考载荷（{exc}），去掉该字段重试一次")
+        return client.chat.completions.create(**kwargs)
 
 
 #: 旧名字，保持 import 不炸。

@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .slot_v2 import ALL_SLOT_V2_VALUES
-from speech_to_speech.memory.voicemem_vendor.llm_config import resolve_api_key, resolve_model
+from speech_to_speech.memory.voicemem_vendor.llm_config import create_chat_completion, resolve_api_key, resolve_model
 
 logger = logging.getLogger(__name__)
 
@@ -129,7 +129,7 @@ class QuerySlotClassifier:
             known.update(name for name, _ in extra_slots)
         system_prompt = _build_system_prompt(extra_slots)
         try:
-            resp = self._client.chat.completions.create(
+            resp = create_chat_completion(self._client, base_url=self._cfg.base_url,
                 model=self._model,
                 messages=[
                     {"role": "system", "content": system_prompt},
@@ -176,7 +176,7 @@ class QuerySlotClassifier:
             '只输出 JSON：{"child": "子话题名"} 或 {"child": null}'
         )
         try:
-            resp = self._client.chat.completions.create(
+            resp = create_chat_completion(self._client, base_url=self._cfg.base_url,
                 model=self._model,
                 messages=[{"role": "user", "content": prompt}],
                 response_format={"type": "json_object"},

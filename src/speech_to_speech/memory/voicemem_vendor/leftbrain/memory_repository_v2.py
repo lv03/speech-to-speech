@@ -41,7 +41,7 @@ from speech_to_speech.memory.voicemem_vendor.leftbrain.cognitive_graph.query_slo
     SlotClassifierConfig,
 )
 from speech_to_speech.memory.voicemem_vendor.leftbrain.local_memory_store import MemorySearchHit
-from speech_to_speech.memory.voicemem_vendor.llm_config import resolve_api_key, resolve_model
+from speech_to_speech.memory.voicemem_vendor.llm_config import create_chat_completion, resolve_api_key, resolve_model
 
 # ---------------------------------------------------------------------------
 # Module-level embedding cache — shared across all instances in the process.
@@ -358,7 +358,7 @@ class LeftBrainMemoryRepositoryV2(LeftBrainMemoryRepository):
                 api_key=resolve_api_key(),
                 base_url=self._base_url,
             )
-            resp = client.chat.completions.create(
+            resp = create_chat_completion(client, base_url=self._base_url,
                 model=resolve_model(),
                 messages=[{"role": "user", "content": summary_prompt}],
                 max_tokens=200,

@@ -24,7 +24,7 @@ from .types import (
     EntityType,
     RelationAnnotation,
 )
-from speech_to_speech.memory.voicemem_vendor.llm_config import resolve_api_key, resolve_model
+from speech_to_speech.memory.voicemem_vendor.llm_config import create_chat_completion, resolve_api_key, resolve_model
 
 logger = logging.getLogger(__name__)
 
@@ -185,7 +185,7 @@ class CognitiveAnnotator:
     def _call_llm(self, user_prompt: str) -> str:
         for attempt in range(3):
             try:
-                resp = self._client.chat.completions.create(
+                resp = create_chat_completion(self._client, base_url=self._cfg.base_url,
                     model=self._model,
                     messages=[
                         {"role": "system", "content": _SYSTEM_PROMPT},

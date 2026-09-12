@@ -29,7 +29,12 @@ import asyncio
 import inspect
 import os
 from typing import AsyncIterator, Callable
-from speech_to_speech.memory.voicemem_vendor.llm_config import resolve_api_key, resolve_base_url, resolve_model
+from speech_to_speech.memory.voicemem_vendor.llm_config import (
+    resolve_api_key,
+    resolve_base_url,
+    resolve_model,
+    thinking_kwargs,
+)
 
 # memory_context 只是「记得关于用户的哪些事」，本身不含人设/风格要求，所以内置
 # provider 把它接在这句后面，而不是拿它整个当 system prompt。
@@ -63,11 +68,14 @@ def openai_reply(model: str | None = None, api_key: str | None = None,
                 api_key=resolve_api_key(api_key),
                 base_url=resolve_base_url(base_url),
             )
+        # 回复也要关思考：这里用不了 llm_config 的同步回退包装（协程只有 await 时才
+        # 会暴露错误），所以直接带上载荷；端点不认时由调用方的异常处理兜住。
         stream = await client.chat.completions.create(
             model=resolve_model(model, "reply"),
             stream=True,
             messages=[{"role": "system", "content": compose_system(memory_context, system)},
                       {"role": "user", "content": text}],
+            **thinking_kwargs(resolve_base_url(base_url)),
         )
         async for chunk in stream:
             delta = chunk.choices[0].delta.content

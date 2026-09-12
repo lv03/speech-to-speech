@@ -23,7 +23,7 @@ from speech_to_speech.memory.voicemem_vendor.leftbrain.mem0_additive_prompt_buil
 )
 
 from speech_to_speech.memory.voicemem_vendor.utils.common.cost_log import log_usage as _log_usage
-from speech_to_speech.memory.voicemem_vendor.llm_config import resolve_api_key, resolve_model
+from speech_to_speech.memory.voicemem_vendor.llm_config import create_chat_completion, resolve_api_key, resolve_model
 
 
 def remove_code_blocks(content: str) -> str:
@@ -331,7 +331,7 @@ class OpenAIMem0V3AdditiveExtractor:
         else:
             _MERGED_UTTERANCE.pop("text", None)
 
-        resp = client.chat.completions.create(
+        resp = create_chat_completion(client, base_url=self._cfg.base_url,
             model=self._cfg.resolved_model(),
             messages=[
                 {"role": "system", "content": system},
@@ -584,7 +584,7 @@ class ConflictResolver:
             '{"memory": []} is a normal and correct answer.'
           )
 
-        resp = client.chat.completions.create(
+        resp = create_chat_completion(client, base_url=self._cfg.base_url,
             model=self._cfg.resolved_model(),
             messages=[{"role": "user", "content": user_content}],
             response_format={"type": "json_object"},

@@ -517,6 +517,7 @@ async function startVoice(): Promise<void> {
     memoryEnabled: settings.memoryEnabled,
     memoryCloudConsent: settings.memoryCloudConsent,
     memoryRoot: join(app.getPath('userData'), 'memory'),
+    memoryCostLogPath: join(app.getPath('userData'), 'logs', 'memory-cost.jsonl'),
     memoryExtractionBaseUrl: settings.memoryExtractionBaseUrl,
     memoryExtractionModel: settings.memoryExtractionModel,
     memoryEmbedderBaseUrl,

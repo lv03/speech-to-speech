@@ -66,7 +66,7 @@ from speech_to_speech.memory.voicemem_vendor.rightbrain.brain import (
     _render_rb_directive,
 )
 from speech_to_speech.memory.voicemem_vendor.utils.defaults import default_utils
-from speech_to_speech.memory.voicemem_vendor.llm_config import resolve_api_key, resolve_base_url, resolve_model
+from speech_to_speech.memory.voicemem_vendor.llm_config import create_chat_completion, resolve_api_key, resolve_base_url, resolve_model
 
 # 新增多少条记忆（左脑事实 + 右脑 heartnote）才巩固一次。见 Ingest() 里那段注释：
 # 巩固是把历史记忆重新概括，每轮跑既慢（7s）又没什么可总结的。session 结束时无论
@@ -701,7 +701,7 @@ class Orchestrator:
                 base_url=self._base_url,
                 timeout=15.0,
             )
-            resp = client.chat.completions.create(
+            resp = create_chat_completion(client, base_url=self._base_url,
                 model=resolve_model(),
                 messages=[{"role": "user", "content": prompt}],
                 response_format={"type": "json_object"},
@@ -724,7 +724,7 @@ class Orchestrator:
                 base_url=self._base_url,
                 timeout=15.0,
             )
-            resp = client.chat.completions.create(
+            resp = create_chat_completion(client, base_url=self._base_url,
                 model=resolve_model(),
                 messages=[{"role": "user", "content": prompt}],
                 temperature=0,
@@ -1031,7 +1031,7 @@ class Orchestrator:
             else:
                 user_content = f"What the user said: {text}\nEmotion: {emotion}{entity_hint}"
 
-            resp = client.chat.completions.create(
+            resp = create_chat_completion(client, base_url=self._base_url,
                 model=resolve_model(),
                 messages=[
                     {"role": "system", "content": system_prompt},
