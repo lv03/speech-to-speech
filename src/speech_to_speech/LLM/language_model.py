@@ -592,14 +592,17 @@ class BaseLanguageModelHandler(BaseHandler[LLMIn, LLMOut], ABC):
         original_chat = runtime_config.chat
         out_of_band = is_out_of_band(response)
         if not out_of_band and original_chat.has_pending_tool_calls():
-            yield EndOfResponse(
-                turn_id=ctx.turn_id,
-                turn_revision=ctx.turn_revision,
-                cancel_generation=gen,
-                response_key=request.response_key,
-                error="Cannot generate a response while function call outputs are pending.",
-            )
-            return
+            # A call whose output was lost must not wedge the session: drop the
+            # stale ones (logged by the chat) and only refuse what is still live.
+            if not original_chat.abandon_stale_pending_tool_calls():
+                yield EndOfResponse(
+                    turn_id=ctx.turn_id,
+                    turn_revision=ctx.turn_revision,
+                    cancel_generation=gen,
+                    response_key=request.response_key,
+                    error="Cannot generate a response while function call outputs are pending.",
+                )
+                return
         if out_of_band:
             try:
                 active_chat = build_active_chat(original_chat, response)

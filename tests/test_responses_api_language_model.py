@@ -916,6 +916,42 @@ def test_generation_is_rejected_until_ordered_tool_output_arrives():
     assert [item.type for item in chat.buffer] == ["message", "function_call", "message"]
 
 
+def test_stale_pending_tool_call_is_dropped_so_the_session_still_answers():
+    """End-to-end guard for the mute-session bug.
+
+    A tool call whose output never arrived used to refuse every later generation
+    ("Cannot generate a response while function call outputs are pending."), so
+    the assistant stayed silent for the rest of the session. Once the call is
+    stale it is abandoned and the turn generates normally.
+    """
+    import time
+
+    handler = _make_handler()
+    handler.client = SimpleNamespace(
+        responses=SimpleNamespace(create=lambda **kwargs: _make_stream(["你好"]))
+    )
+    chat = Chat(5)
+    chat.add_item(make_user_message("first"))
+    chat.add_ordered_function_call(
+        RealtimeConversationItemFunctionCall(
+            type="function_call",
+            call_id="call_lost",
+            name="search_knowledge",
+            arguments="{}",
+        )
+    )
+    chat.add_item(make_user_message("second"))
+    # The output never came back: age the call past the grace period.
+    chat._pending_call_since["call_lost"] = time.monotonic() - 300
+    request = GenerateResponseRequest(runtime_config=RuntimeConfig(chat=chat))
+
+    outputs = list(handler.process(request))
+
+    errors = [getattr(output, "error", None) for output in outputs]
+    assert not any(error and "pending" in error for error in errors)
+    assert [item.type for item in chat.buffer] == ["message", "message"]
+
+
 def test_responses_api_timing_logs_only_text_chunks():
     handler = object.__new__(ResponsesApiModelHandler)
     handler._times = [0.01]

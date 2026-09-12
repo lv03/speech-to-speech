@@ -1543,3 +1543,84 @@ class TestBuildActiveChat:
 
         with pytest.raises(ChatItemError):
             build_active_chat(original, resp)
+
+
+def test_stale_pending_tool_calls_are_abandoned_instead_of_wedging_the_chat():
+    """A lost tool output must not refuse every later generation.
+
+    The assistant's function_call item stays in the history with no output, which
+    is exactly what the "outputs are pending" gate refuses on. After the grace
+    period the call (and its history item) is dropped so the session keeps going.
+    """
+    import time
+
+    chat = Chat(5)
+    chat.add_item(make_user_message("first"))
+    chat.add_ordered_function_call(
+        RealtimeConversationItemFunctionCall(
+            type="function_call",
+            call_id="call_lost",
+            name="search_knowledge",
+            arguments="{}",
+        )
+    )
+    chat.add_ordered_function_call(
+        RealtimeConversationItemFunctionCall(
+            type="function_call",
+            call_id="call_fresh",
+            name="search_knowledge",
+            arguments="{}",
+        )
+    )
+    # Age only the first call.
+    chat._pending_call_since["call_lost"] = time.monotonic() - 300
+
+    abandoned = chat.abandon_stale_pending_tool_calls(stale_after_s=20)
+
+    assert abandoned == ["call_lost"]
+    assert chat.has_pending_tool_calls() is True  # the fresh one is still live
+    assert [item.call_id for item in chat.buffer if item.type == "function_call"] == ["call_fresh"]
+    # Idempotent: nothing left to abandon for that call.
+    assert chat.abandon_stale_pending_tool_calls(stale_after_s=20) == []
+
+
+def test_fresh_pending_tool_calls_are_never_abandoned():
+    chat = Chat(5)
+    chat.add_item(make_user_message("first"))
+    chat.add_ordered_function_call(
+        RealtimeConversationItemFunctionCall(
+            type="function_call",
+            call_id="call_live",
+            name="search_knowledge",
+            arguments="{}",
+        )
+    )
+
+    assert chat.abandon_stale_pending_tool_calls(stale_after_s=20) == []
+    assert chat.has_pending_tool_calls() is True
+
+
+def test_tool_output_clears_the_abandonment_clock():
+    import time
+
+    chat = Chat(5)
+    chat.add_item(make_user_message("first"))
+    chat.add_ordered_function_call(
+        RealtimeConversationItemFunctionCall(
+            type="function_call",
+            call_id="call_ok",
+            name="search_knowledge",
+            arguments="{}",
+        )
+    )
+    chat.append_tool_output(
+        "call_ok",
+        RealtimeConversationItemFunctionCallOutput(
+            type="function_call_output",
+            call_id="call_ok",
+            output="result",
+        ),
+    )
+
+    assert chat._pending_call_since == {}
+    assert chat.abandon_stale_pending_tool_calls(stale_after_s=0) == []

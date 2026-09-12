@@ -1558,6 +1558,71 @@ async def test_memory_handler_injects_per_response_and_observes_once():
     await handler.close()
 
 
+async def test_memory_handler_continues_the_turn_when_the_lookup_is_too_slow(monkeypatch, caplog):
+    """A slow memory backend must not delay the reply (or tool scheduling)."""
+    import time as time_module
+
+    class _SlowProvider(_FakeMemoryProvider):
+        def prefetch_final(self, **_kwargs):
+            time_module.sleep(1.0)
+            return "never used"
+
+    import speech_to_speech.api.openai_realtime.audio_client as audio_client_module
+
+    monkeypatch.setattr(audio_client_module, "MEMORY_TURN_TIMEOUT_S", 0.05)
+    provider = _SlowProvider()
+    conn = RecordingConnection()
+    handler = _MemoryTurnHandler(conn, provider)
+
+    started = time_module.monotonic()
+    with caplog.at_level(logging.WARNING):
+        await handler.handle_event(_transcription_completed("item_1", "我住哪里？"))
+    elapsed = time_module.monotonic() - started
+
+    assert elapsed < 0.5, elapsed
+    assert conn.sent == [{"type": "response.create"}]  # the turn still happens
+    assert "continuing without memory" in caplog.text
+    await handler.close()
+
+
+async def test_memory_handler_partial_timeout_does_not_block_the_loop(monkeypatch):
+    import time as time_module
+
+    class _SlowProvider(_FakeMemoryProvider):
+        def prefetch_partial(self, **_kwargs):
+            time_module.sleep(1.0)
+            return ""
+
+    import speech_to_speech.api.openai_realtime.audio_client as audio_client_module
+
+    monkeypatch.setattr(audio_client_module, "MEMORY_TURN_TIMEOUT_S", 0.05)
+    handler = _MemoryTurnHandler(RecordingConnection(), _SlowProvider())
+
+    started = time_module.monotonic()
+    await handler.handle_event(_transcription_delta("item_1", "我住哪"))
+    elapsed = time_module.monotonic() - started
+
+    assert elapsed < 0.5, elapsed
+    await handler.close()
+
+
+async def test_memory_lookup_failure_does_not_block_the_loop(monkeypatch):
+    class _BrokenProvider(_FakeMemoryProvider):
+        def prefetch_final(self, **_kwargs):
+            raise RuntimeError("backend exploded")
+
+    import speech_to_speech.api.openai_realtime.audio_client as audio_client_module
+
+    monkeypatch.setattr(audio_client_module, "MEMORY_TURN_TIMEOUT_S", 0.5)
+    conn = RecordingConnection()
+    handler = _MemoryTurnHandler(conn, _BrokenProvider())
+
+    await handler.handle_event(_transcription_completed("item_1", "我住哪里？"))
+
+    assert conn.sent == [{"type": "response.create"}]
+    await handler.close()
+
+
 async def test_memory_handler_creates_a_plain_response_when_locked():
     provider = _FakeMemoryProvider()
     provider.set_unlocked(False)
@@ -1606,3 +1671,50 @@ def _transcription_completed(item_id: str, transcript: str):
         item_id=item_id,
         transcript=transcript,
     )
+
+
+async def test_tool_path_is_logged_from_schedule_to_delivery(caplog):
+    """The path that once went silent now names every step."""
+    conn = RecordingConnection()
+
+    async def executor(_name, _arguments):
+        return "result"
+
+    coordinator = _ToolCallCoordinator(
+        conn,
+        RealtimeAudioClientConfig(tools=[TOOL_DEFINITION], tool_executor=executor),
+    )
+    with caplog.at_level(logging.INFO):
+        coordinator.handle_event(tool_call("call_1"))
+        coordinator.handle_event(response_done(output=[function_call("call_1")]))
+        await wait_until(lambda: len(conn.sent) == 2)
+
+    assert "[tool] start name=" in caplog.text
+    assert "[tool] done name=" in caplog.text
+    assert "[tool] output sent call_id=call_1" in caplog.text
+    await coordinator.close()
+
+
+async def test_cancelled_batch_warns_about_unanswered_calls(caplog):
+    """A dropped batch leaves server-side pending calls: say so loudly."""
+    release = asyncio.Event()
+
+    async def executor(_name, _arguments):
+        await release.wait()
+        return "late"
+
+    conn = RecordingConnection()
+    coordinator = _ToolCallCoordinator(
+        conn,
+        RealtimeAudioClientConfig(tools=[TOOL_DEFINITION], tool_executor=executor),
+    )
+    coordinator.handle_event(tool_call("call_1"))
+    await wait_until(lambda: coordinator._pending_tool_flushes > 0)
+
+    with caplog.at_level(logging.WARNING):
+        coordinator.handle_event(response_done(status="cancelled", output=[function_call("call_1")]))
+        await asyncio.sleep(0)
+
+    assert "ended without completing 1 tool call(s): call_1" in caplog.text
+    release.set()
+    await coordinator.close()

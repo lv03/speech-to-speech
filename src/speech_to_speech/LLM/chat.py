@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import time
 from collections.abc import Callable, Sequence
 from copy import deepcopy
 from typing import Any, Literal, Union
@@ -42,6 +43,11 @@ from pydantic import BaseModel
 from speech_to_speech.utils.utils import _generate_id
 
 logger = logging.getLogger(__name__)
+
+#: How long a function call may wait for its output before it is abandoned.
+#: Every built-in tool answers at once (a background agent task returns its id
+#: immediately), so reaching this only means the output was actually lost.
+STALE_PENDING_TOOL_CALL_S = 20.0
 
 AUDIO_INPUT_HISTORY_PLACEHOLDER = "[User audio input]"
 
@@ -111,6 +117,8 @@ class Chat:
         # is evicted -- or, with a compactor, summarized in the background.
         self.buffer: list[SupportedItem] = []
         self._pending_tool_calls: dict[str, RealtimeConversationItemFunctionCall] = {}
+        #: When each pending call was announced, so a lost output can be given up on.
+        self._pending_call_since: dict[str, float] = {}
         # Local models can emit text after a tool call in the same response.
         # Those calls stay in their emitted buffer position, but serializers
         # omit them until a function_call_output pairs the call.
@@ -193,6 +201,7 @@ class Chat:
         """Body of :meth:`append_tool_output`. Caller must hold ``_lock``."""
         if self._has_call_id_in_buffer(call_id):
             self._pending_tool_calls.pop(call_id, None)
+            self._pending_call_since.pop(call_id, None)
             self._mark_call_completed(call_id, output_item.status)
             self._ordered_pending_call_ids.discard(call_id)
             self.buffer.append(output_item)
@@ -201,6 +210,7 @@ class Chat:
         if call_id in self._pending_tool_calls:
             logger.info("Re-injecting evicted function_call for call_id=%s", call_id)
             fc = self._pending_tool_calls.pop(call_id)
+            self._pending_call_since.pop(call_id, None)
             self._ordered_pending_call_ids.discard(call_id)
             fc.status = "completed" if output_item.status is None else output_item.status
             self.buffer.append(fc)
@@ -253,6 +263,7 @@ class Chat:
                 self.buffer.append(item)
                 self._ordered_pending_call_ids.add(item.call_id)
             self._pending_tool_calls[item.call_id] = item
+            self._pending_call_since[item.call_id] = time.monotonic()
             logger.debug("Added function_call to chat (call_id=%s)", item.call_id)
 
         elif isinstance(item, RealtimeConversationItemFunctionCallOutput):
@@ -301,6 +312,54 @@ class Chat:
         """Whether the conversation is waiting for any function-call output."""
         with self._lock:
             return bool(self._pending_tool_calls)
+
+    def abandon_stale_pending_tool_calls(
+        self,
+        *,
+        stale_after_s: float = STALE_PENDING_TOOL_CALL_S,
+    ) -> list[str]:
+        """Give up on announced calls whose output never arrived.
+
+        The assistant's ``function_call`` item stays in the history without a
+        matching output, and every later generation is refused with "Cannot
+        generate a response while function call outputs are pending." — one lost
+        tool result made the whole session mute. Dropping the stale item (instead
+        of the session) trades a lost result for a conversation that keeps going.
+
+        Returns the abandoned call ids, newest last; empty when nothing is stale.
+        A very late output for an abandoned call is rejected as
+        ``invalid_conversation_item`` by the conversation handler (logged, not
+        fatal), which is the price of never leaving a session mute.
+        """
+        now = time.monotonic()
+        with self._lock:
+            stale = sorted(
+                call_id
+                for call_id, announced_at in self._pending_call_since.items()
+                if now - announced_at >= max(0.0, stale_after_s)
+            )
+            if not stale:
+                return []
+            stale_ids = set(stale)
+            self.buffer = [
+                item
+                for item in self.buffer
+                if not (
+                    isinstance(item, RealtimeConversationItemFunctionCall)
+                    and item.call_id in stale_ids
+                )
+            ]
+            for call_id in stale:
+                self._pending_tool_calls.pop(call_id, None)
+                self._ordered_pending_call_ids.discard(call_id)
+                self._pending_call_since.pop(call_id, None)
+        logger.warning(
+            "Abandoned %d tool call(s) with no output after %.0fs: %s",
+            len(stale),
+            stale_after_s,
+            ", ".join(stale),
+        )
+        return stale
 
     def trim_if_needed(self, compactor: CompactFn | None = None) -> None:
         """Enforce the size limit after a generation completes. Fires when

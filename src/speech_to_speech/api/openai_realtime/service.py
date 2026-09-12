@@ -823,7 +823,11 @@ class RealtimeService:
         response; stale generations are discarded by the router. Unkeyed late
         failures remain gated on active/pending state for compatibility.
         """
-        logger.info("Response failed: %s", transcript_for_log(event.message))
+        # The message is the pipeline's own failure reason, never user speech, so
+        # it is logged verbatim: redacting it to `chars=N` (as transcript logging
+        # does) made every failure undiagnosable from a production log.
+        reason = str(event.message or "").strip().replace("\n", " ")[:300]
+        logger.info("Response failed: %s", reason or "(no reason given)")
         st = self._state(conn_id)
         if event.response_key is None and not (st.in_response or st.response_pending):
             return []

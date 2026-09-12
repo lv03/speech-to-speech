@@ -11,6 +11,8 @@ from threading import Event, Thread
 from time import sleep
 
 import numpy as np
+import logging
+
 import pytest
 from openai.types.realtime import (
     ConversationItemCreatedEvent,
@@ -4211,6 +4213,21 @@ class TestDispatchPipelineEvent:
         assert done[0].response.status_details.error.type == "response_failed"
         # Slot released so the next response is not locked out.
         assert service._state(conn_id).in_response is False
+
+    def test_failure_reason_is_logged_verbatim(self, service, conn_id, caplog):
+        """A failed response must say why: `chars=67` is not a diagnosis.
+
+        Transcript redaction used to swallow the pipeline's own error message,
+        which is how "assistant went silent" became undebuggable in production.
+        """
+        state = service._state(conn_id)
+        state.in_response = True
+        reason = "Cannot generate a response while function call outputs are pending."
+
+        with caplog.at_level(logging.INFO):
+            service.dispatch_pipeline_event(conn_id, ResponseFailedEvent(message=reason))
+
+        assert f"Response failed: {reason}" in caplog.text
 
     def test_failed_text_only_response_emits_text_done(self, service, conn_id):
         from openai.types.realtime.realtime_response_create_params import RealtimeResponseCreateParams

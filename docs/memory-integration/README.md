@@ -152,6 +152,18 @@
 - **Vendor 源码要成套**：`voicemem_vendor/stream.py` 最初漏拷，prefetch 第一次调用就
   `ModuleNotFoundError: ...voicemem_vendor.stream`（写路径和 health 都不会暴露它）。
   已补齐，并由 `tests/test_memory_vendor_client.py` 的"vendoring completeness"用例兜住。
+- **记忆调用必须有硬预算（2026-09-12 修复）**：客户端接收循环里，记忆处理在
+  `tool_calls.handle_event` 和事件打印/播放**之前**被 `await`，所以一次慢调用会同时
+  延迟工具调度、音频播放和事件日志。现在交互路径有 `MEMORY_TURN_TIMEOUT_S = 2.0`
+  （超时就"这一轮无记忆"，见 `api/openai_realtime/audio_client.py`），provider 侧另有
+  `interactive_timeout_ms` 的线程池兜底（`memory/provider.py::_call`）。真实事故：一次
+  慢 `prefetch_final` 把接收循环堵了约 30 秒，期间服务端声明的 `search_knowledge` 调用
+  没人执行，会话随后每一轮都被拒（助手"哑掉"）。
+- **服务端兜底：陈旧未回填的工具调用会被放弃（2026-09-12 修复）**：调用声明后 20 秒
+  仍没有输出，`Chat.abandon_stale_pending_tool_calls()` 会把该 `function_call` 从历史里
+  去掉并告警，而不是让之后每一轮都撞 "Cannot generate a response while function call
+  outputs are pending."（旧行为 = 一段会话彻底哑掉）。迟到很久的输出会被拒为
+  `invalid_conversation_item` 错误事件（不致命）。
 - **`/embed` 路由必须复用 store 的模型**：`desktop/patches/qmd-embed-route.patch` 若调用
   `getDefaultLlamaCpp()`（无 config）会退回到默认 HF 模型，导致每次记忆读取去下载/加载
   另一个模型并卡住；正确做法是用 `store.internal.llm` 并从 `embedModelUri` 取模型名。

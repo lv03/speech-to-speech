@@ -723,12 +723,22 @@ class _ToolCallCoordinator:
             batch.output_indices.setdefault(call_id, output_index)
         batch.pending_deliveries += 1
         self._pending_tool_flushes += 1
+        display_name = getattr(call, "name", None) or "<unnamed>"
+        logger.info("[tool] start name=%s call_id=%s response=%s", display_name, call_id, response_id)
 
         async def execute() -> None:
+            started = time.monotonic()
             result = await self._execute_tool(
                 call_id,
                 getattr(call, "name", None),
                 getattr(call, "arguments", None),
+            )
+            logger.info(
+                "[tool] done name=%s call_id=%s chars=%d elapsed=%.2fs",
+                display_name,
+                call_id,
+                len(result.output or ""),
+                time.monotonic() - started,
             )
             if not batch.cancelled:
                 batch.results[call_id] = result
@@ -766,6 +776,11 @@ class _ToolCallCoordinator:
                             },
                         }
                     )
+                    logger.info(
+                        "[tool] output sent call_id=%s chars=%d",
+                        result.call_id,
+                        len(result.output or ""),
+                    )
                     # response.done can cancel the batch while send() is
                     # suspended on transport backpressure. _cancel_batch()
                     # already releases its counters, so do not account for the
@@ -797,6 +812,18 @@ class _ToolCallCoordinator:
         self._kick_follow_up()
 
     def _cancel_batch(self, response_id: str, batch: _ToolResponseBatch) -> None:
+        undelivered = sorted(batch.call_ids - batch.delivered_call_ids)
+        if undelivered:
+            # The server keeps these calls pending until an output arrives, and
+            # refuses every later generation meanwhile (that is how a session goes
+            # mute), so make the loss loud in the log.
+            logger.warning(
+                "[tool] response=%s ended without completing %d tool call(s): %s "
+                "(no output sent; the conversation will refuse new responses while these stay pending)",
+                response_id,
+                len(undelivered),
+                ",".join(undelivered),
+            )
         batch.cancelled = True
         self._pending_tool_flushes -= batch.pending_deliveries
         batch.pending_deliveries = 0
@@ -810,6 +837,11 @@ class _ToolCallCoordinator:
     def _handle_error(self, error: Any) -> None:
         if getattr(error, "event_id", None) != self._pending_create_id:
             return
+        logger.info(
+            "[tool] response.create rejected (type=%s code=%s)",
+            getattr(error, "type", None),
+            getattr(error, "code", None),
+        )
         is_collision = "conversation_already_has_active_response" in {
             getattr(error, "type", None),
             getattr(error, "code", None),
@@ -855,12 +887,22 @@ class _ToolCallCoordinator:
                 or self._pending_create_id is not None
                 or self._waiting_for_response_after_collision
             ):
+                logger.debug(
+                    "[tool] follow-up not sent yet (closing=%s flushes=%d queued=%d active=%s pending=%s collision=%s)",
+                    self._closing,
+                    self._pending_tool_flushes,
+                    self._queued_follow_ups,
+                    self._active_response_id,
+                    self._pending_create_id,
+                    self._waiting_for_response_after_collision,
+                )
                 return
             self._next_create_sequence += 1
             create_id = f"tool_{self._next_create_sequence}"
             self._pending_create_id = create_id
             self._pending_create_follow_ups = self._queued_follow_ups
             self._pending_create_saw_response = False
+            logger.info("[tool] follow-up response.create sent id=%s after %d tool result(s)", create_id, self._queued_follow_ups)
             try:
                 await self._conn.send(
                     {
@@ -906,6 +948,17 @@ async def _wait_for_stop(stop_event: Event) -> None:
         await asyncio.to_thread(stop_event.wait, 0.1)
 
 
+#: Hard budget for one memory lookup on the interactive path.
+#:
+#: The receive loop awaits the memory handler *before* tool scheduling, audio
+#: playback and event printing, so a slow lookup delays all three. Memory is
+#: best-effort and the assistant must keep talking: past this budget the turn
+#: continues without memory, and the timeout is logged (it used to block the
+#: loop for as long as the backend felt like it — one stalled lookup left a
+#: tool call unanswered and the whole session mute).
+MEMORY_TURN_TIMEOUT_S = 2.0
+
+
 class _MemoryTurnHandler:
     """Feeds transcription events to the memory bridge and creates responses locally.
 
@@ -928,17 +981,46 @@ class _MemoryTurnHandler:
             item_id = str(getattr(event, "item_id", "") or "")
             text = self._partials.get(item_id, "") + (getattr(event, "delta", "") or "")
             self._partials[item_id] = text
-            await self._bridge.on_partial(item_id=item_id, text=text)
+            await self._within_budget("prefetch_partial", self._bridge.on_partial(item_id=item_id, text=text))
         elif event_type == "conversation.item.input_audio_transcription.completed":
             item_id = str(getattr(event, "item_id", "") or "")
             transcript = getattr(event, "transcript", "") or ""
             self._partials.pop(item_id, None)
-            decision = await self._bridge.on_final(item_id=item_id, text=transcript)
+            decision = await self._within_budget(
+                "prefetch_final", self._bridge.on_final(item_id=item_id, text=transcript)
+            )
+            if decision is None:
+                # Out of budget: answer the turn without memory rather than leave
+                # the client waiting and the response uncreated.
+                from speech_to_speech.memory.injection import InjectionDecision
+
+                decision = InjectionDecision(False, "memory budget exceeded")
             await self._create_response(decision)
         elif event_type == "response.created":
             self._response_active = True
         elif event_type in {"response.done", "response.cancelled", "response.failed"}:
             self._response_active = False
+
+    async def _within_budget(self, label: str, awaitable: Any) -> Any:
+        """Await one memory call under :data:`MEMORY_TURN_TIMEOUT_S`.
+
+        Returns ``None`` when the lookup overran (or failed): the caller then
+        proceeds without memory. This is the guard that keeps a slow memory
+        backend from delaying tool scheduling, playback and event handling.
+        """
+        started = time.monotonic()
+        try:
+            return await asyncio.wait_for(awaitable, MEMORY_TURN_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Memory %s exceeded %.1fs; continuing without memory",
+                label,
+                MEMORY_TURN_TIMEOUT_S,
+            )
+            return None
+        except Exception as exc:  # noqa: BLE001 - memory must never break the loop
+            logger.warning("Memory %s failed after %.2fs: %s", label, time.monotonic() - started, exc)
+            return None
 
     async def _create_response(self, decision: Any) -> None:
         if self._response_active:
