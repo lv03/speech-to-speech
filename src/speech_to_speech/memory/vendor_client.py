@@ -31,6 +31,7 @@ import inspect
 import logging
 import os
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -111,7 +112,14 @@ class VendorClient:
         self._writer: Any = None
         self._streams: dict[str, Any] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
+        # Prefetch, observe and flush arrive on different threads (the bridge
+        # offloads each provider call), and a loop tolerates one runner at a
+        # time: without this, a close during an in-flight prefetch raised
+        # "This event loop is already running".
+        self._loop_lock = threading.Lock()
         self._unlocked = False
+        #: Budget for the call in flight, set by ``request``/``_dispatch``.
+        self._deadline_s: float | None = None
         self._last_error = ""
         self._backend_ready: bool | None = None
         self._backend_error = ""
@@ -193,11 +201,12 @@ class VendorClient:
             except Exception as exc:  # noqa: BLE001 - defensive
                 logger.debug("vendor prefetch stream cancel failed: %s", exc)
         self._streams.clear()
-        if self._loop is not None:
-            if not self._loop.is_closed():
-                self._cancel_pending_tasks(self._loop)
-                self._loop.close()
-            self._loop = None
+        with self._loop_lock:
+            if self._loop is not None:
+                if not self._loop.is_closed():
+                    self._cancel_pending_tasks(self._loop)
+                    self._loop.close()
+                self._loop = None
         if self._adapter is not None:
             try:
                 self._adapter.flush()
@@ -214,15 +223,18 @@ class VendorClient:
         *,
         timeout_ms: int | None = None,
     ) -> dict:
-        """Run one sidecar-protocol method in-process.
+        """Run one sidecar-protocol method in-process, under a deadline.
 
-        ``timeout_ms`` is accepted for signature compatibility with
-        ``SidecarClient``; in-process calls cannot be abandoned mid-flight, so
-        it is not enforced.
+        The caller's budget is a hard one, exactly as for the sidecar: a slow
+        call must end as "no memory this turn", never as a stalled voice client.
+        The deadline covers the event-loop part of the work (awaitables run with
+        ``asyncio.wait_for``); blocking helper work (turn writer, adapter calls)
+        is bounded by the provider, which gives up on the same budget.
         """
-        del timeout_ms
         if method not in _RPC_METHODS:
             raise VendorClientError(f"unsupported memory method: {method}")
+        budget_ms = self.background_timeout_ms if method == "flush" else (timeout_ms or self.timeout_ms)
+        self._deadline_s = max(0.001, float(budget_ms) / 1000.0)
         payload = dict(params or {})
         try:
             result = self._dispatch(method, payload)
@@ -419,6 +431,8 @@ class VendorClient:
 
     @staticmethod
     def _cancel_pending_tasks(loop: asyncio.AbstractEventLoop) -> None:
+        # Caller holds _loop_lock, so this never runs against a loop another
+        # thread is driving.
         """Cancel in-flight work before the loop closes.
 
         voicemem's stream keeps a speculation task per session; closing the loop
@@ -433,15 +447,21 @@ class VendorClient:
         loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
 
     def _run(self, awaitable: Any) -> Any:
-        """Run one backend call on the client's persistent loop.
+        """Run one backend call on the client's persistent loop, under the deadline.
 
         voicemem's prefetch stream owns speculation tasks for the life of the
         session, so a fresh ``asyncio.run`` per call would break it (same reason
-        the sidecar keeps one loop).
+        the sidecar keeps one loop). ``wait_for`` keeps a wedged stream from
+        holding the caller — and with it the voice client's event loop — open
+        indefinitely.
         """
         if not inspect.isawaitable(awaitable):
             return awaitable
-        return self._event_loop().run_until_complete(awaitable)
+        deadline = self._deadline_s
+        with self._loop_lock:
+            if deadline is None:
+                return self._event_loop().run_until_complete(awaitable)
+            return self._event_loop().run_until_complete(asyncio.wait_for(awaitable, deadline))
 
     def _event_loop(self) -> asyncio.AbstractEventLoop:
         """The client's persistent loop, created on first use."""

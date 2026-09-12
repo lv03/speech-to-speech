@@ -452,3 +452,95 @@ def test_vendored_package_has_every_module_the_glue_imports() -> None:
     stream = importlib.import_module(f"{vendor.__name__}.stream")
     assert hasattr(stream, "VoiceStream")  # core.VoiceMem.stream() returns one
     assert isinstance(stream.SOUND_ONLY_TEXT, str)  # orchestrator imports it
+
+
+def test_vendor_close_during_an_in_flight_prefetch_is_safe(tmp_path: Path) -> None:
+    """The reported failure: closing while a prefetch drove the loop.
+
+    The bridge offloads prefetch and close to different threads, so closing used
+    to hit "This event loop is already running" and skip the cleanup.
+    """
+    import asyncio
+    import threading
+
+    class _SlowStream:
+        async def feed_partial(self, turn_id: str, revision: int, text: str) -> Any:
+            await asyncio.sleep(0.3)
+            return SimpleNamespace(memory_context="ctx", stale=False)
+
+        async def feed_final(self, turn_id: str, revision: int, text: str) -> Any:
+            return await self.feed_partial(turn_id, revision, text)
+
+        def cancel(self) -> None:
+            return None
+
+    class _SlowAdapter:
+        def set_permission(self, is_unlocked: Any) -> None:
+            del is_unlocked
+
+        def open_prefetch(self) -> _SlowStream:
+            return _SlowStream()
+
+    client = VendorClient(
+        memory_root=str(tmp_path / "mem"),
+        extraction_base_url="http://127.0.0.1:9/v1",
+        adapter=_SlowAdapter(),
+    )
+    client.set_permission(unlocked=True)
+
+    failures: list[BaseException] = []
+
+    def prefetch() -> None:
+        try:
+            client.request("prefetch_partial", {"sessionId": "s", "turnId": "t", "revision": 0, "text": "x"})
+        except BaseException as exc:  # noqa: BLE001 - recorded for the assertion
+            failures.append(exc)
+
+    worker = threading.Thread(target=prefetch)
+    worker.start()
+    while client._loop is None:  # type: ignore[attr-defined]
+        pass
+
+    client.close()  # must wait for the in-flight call instead of racing it
+    worker.join(timeout=5)
+
+    assert failures == []
+
+
+def test_vendor_request_honours_its_budget(tmp_path: Path) -> None:
+    """A wedged prefetch stream must not hold the caller open."""
+    import asyncio
+    import time
+
+    class _WedgedStream:
+        async def feed_partial(self, *args: Any, **kwargs: Any) -> Any:
+            await asyncio.sleep(30)
+            raise AssertionError("never reached")
+
+        async def feed_final(self, *args: Any, **kwargs: Any) -> Any:
+            return await self.feed_partial()
+
+        def cancel(self) -> None:
+            return None
+
+    class _WedgedAdapter:
+        def set_permission(self, is_unlocked: Any) -> None:
+            del is_unlocked
+
+        def open_prefetch(self) -> _WedgedStream:
+            return _WedgedStream()
+
+    client = VendorClient(
+        memory_root=str(tmp_path / "mem"),
+        extraction_base_url="http://127.0.0.1:9/v1",
+        adapter=_WedgedAdapter(),
+        timeout_ms=150,
+    )
+    client.set_permission(unlocked=True)
+    started = time.monotonic()
+
+    with pytest.raises(VendorClientError, match="prefetch_final failed"):
+        client.request("prefetch_final", {"sessionId": "s", "turnId": "t", "revision": 0, "text": "x"})
+
+    assert time.monotonic() - started < 5.0  # the budget, not the 30s sleep
+    client.close()

@@ -259,3 +259,77 @@ def test_other_embed_failures_stay_terse(monkeypatch):
 
     assert str(caught.value) == "QMD embed endpoint failed: ConnectionError"
 
+
+
+def test_slow_client_calls_are_abandoned_at_the_budget(tmp_path):
+    """Memory work is best-effort: a hanging client must not pin the caller."""
+    import threading
+    import time
+
+    blocked = threading.Event()
+
+    class BlockingClient:
+        def start(self):
+            return None
+
+        def health(self):
+            return {"ok": True, "backendReady": True}
+
+        def set_permission(self, **_kwargs):
+            return {}
+
+        def request(self, *_args, **_kwargs):
+            blocked.wait(30)  # never released
+            return {}
+
+        def close(self):
+            return None
+
+    instance = MemoryProvider(
+        _config(tmp_path, interactive_timeout_ms=80, background_timeout_ms=80),
+        client=BlockingClient(),
+    )
+    instance.set_unlocked(True)  # reads/writes are gated on the security gate
+    started = time.monotonic()
+
+    assert instance.prefetch_final(session_id="s", turn_id="t", revision=0, text="我住哪里") == ""
+    assert instance.observe(session_id="s", turns=[{"turn_id": "t", "text": "x"}])["accepted"] == []
+    assert instance.flush(session_id="s") == 0
+    assert instance.health()["ok"] is False
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 5.0, elapsed
+    assert "budget" in instance.degraded_reason
+    blocked.set()
+    instance.close()
+
+
+def test_shutdown_does_not_wait_for_abandoned_calls(tmp_path):
+    import threading
+    import time
+
+    blocked = threading.Event()
+
+    class BlockingClient:
+        def health(self):
+            return {"ok": True, "backendReady": True}
+
+        def set_permission(self, **_kwargs):
+            return {}
+
+        def request(self, *_args, **_kwargs):
+            blocked.wait(30)
+            return {}
+
+        def close(self):
+            return None
+
+    instance = MemoryProvider(_config(tmp_path, interactive_timeout_ms=50), client=BlockingClient())
+    assert instance.start() is True
+    assert instance.prefetch_final(session_id="s", turn_id="t", revision=0, text="x") == ""
+
+    started = time.monotonic()
+    instance.close()
+
+    assert time.monotonic() - started < 3.0
+    blocked.set()

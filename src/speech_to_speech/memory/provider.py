@@ -15,6 +15,8 @@ from __future__ import annotations
 import atexit
 import logging
 from collections.abc import Callable, Iterable, Mapping
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from typing import Any
 
 from .config import MemoryConfig
@@ -30,6 +32,18 @@ logger = logging.getLogger(__name__)
 
 class MemoryProviderError(RuntimeError):
     """Raised only for programmer errors (bad config), never for outages."""
+
+
+class MemoryProviderTimeout(RuntimeError):
+    """One client call exceeded its budget and was abandoned.
+
+    The call may still be running inside the backend; what matters is that the
+    caller (the voice client's event loop) gets control back on time.
+    """
+
+
+#: Memory calls run in this pool so a wedged backend cannot pin the caller.
+_DEADLINE_POOL_WORKERS = 2
 
 
 class MemoryProvider:
@@ -48,6 +62,7 @@ class MemoryProvider:
         self._degraded_reason = ""
         self._client = client
         self._client_factory = client_factory or self._default_client_factory
+        self._deadline_pool: ThreadPoolExecutor | None = None
         self._max_chars = int(config.max_context_chars or DEFAULT_MAX_CHARS)
         # The sidecar is a child process; make sure it is stopped even when the
         # session never started (e.g. the voice engine exits right after boot).
@@ -72,9 +87,8 @@ class MemoryProvider:
         if not self.enabled:
             return False
         try:
-            client = self._ensure_client()
-            health = client.health()
-            client.set_permission(unlocked=False)
+            health = self._call("health", lambda: self._ensure_client().health())
+            self._ensure_client().set_permission(unlocked=False)
             if health.get("backendReady") is False:
                 # The sidecar is up but its embedding backend is not: report the
                 # reason instead of pretending memory works.
@@ -101,6 +115,10 @@ class MemoryProvider:
             atexit.unregister(self.close)
         except Exception:  # pragma: no cover - unregister is best effort
             pass
+        pool, self._deadline_pool = self._deadline_pool, None
+        if pool is not None:
+            # Abandoned calls may still be running; never wait for them.
+            pool.shutdown(wait=False, cancel_futures=True)
         if self._client is not None:
             try:
                 self._client.close()
@@ -142,7 +160,10 @@ class MemoryProvider:
             for turn in turns
         ]
         try:
-            return self._ensure_client().request("observe", {"sessionId": session_id, "turns": payload})
+            return self._call(
+                "observe",
+                lambda: self._ensure_client().request("observe", {"sessionId": session_id, "turns": payload}),
+            )
         except Exception as exc:  # noqa: BLE001 - a memory outage must never raise
             self._degrade("observe", exc)
             return {"accepted": [], "rejected": [], "pendingTurns": 0}
@@ -152,8 +173,12 @@ class MemoryProvider:
             return 0
         params = {"sessionId": session_id} if session_id else {}
         try:
-            result = self._ensure_client().request(
-                "flush", params, timeout_ms=self._config.background_timeout_ms
+            result = self._call(
+                "flush",
+                lambda: self._ensure_client().request(
+                    "flush", params, timeout_ms=self._config.background_timeout_ms
+                ),
+                timeout_ms=self._config.background_timeout_ms,
             )
             return int(result.get("batches", 0))
         except Exception as exc:  # noqa: BLE001 - a memory outage must never raise
@@ -164,10 +189,16 @@ class MemoryProvider:
         if not self.enabled:
             return {"ok": True, "backend": "off"}
         try:
-            return self._ensure_client().health()
+            payload = dict(self._call("health", lambda: self._ensure_client().health()))
         except Exception as exc:  # noqa: BLE001 - a memory outage must never raise
             self._degrade("health", exc)
             return {"ok": False, "backend": "voicemem", "warning": self._degraded_reason}
+        if self._degraded_reason:
+            # The client may still answer health while turns are failing: report
+            # the live degradation instead of a stale "ok".
+            payload["ok"] = False
+            payload["warning"] = self._degraded_reason
+        return payload
 
     # ── internals ────────────────────────────────────────────────────────────
 
@@ -178,14 +209,17 @@ class MemoryProvider:
         if not cleaned:
             return ""
         try:
-            result = self._ensure_client().request(
+            result = self._call(
                 method,
-                {
-                    "sessionId": session_id,
-                    "turnId": turn_id,
-                    "revision": int(revision),
-                    "text": cleaned,
-                },
+                lambda: self._ensure_client().request(
+                    method,
+                    {
+                        "sessionId": session_id,
+                        "turnId": turn_id,
+                        "revision": int(revision),
+                        "text": cleaned,
+                    },
+                ),
             )
             self._degraded_reason = ""
             return str(result.get("context", ""))[: self._max_chars]
@@ -198,6 +232,32 @@ class MemoryProvider:
         if self._client is None:
             self._client = self._client_factory()
         return self._client
+
+    def _call(self, method: str, fn: Callable[[], Any], *, timeout_ms: int | None = None) -> Any:
+        """Run one client call with a hard deadline.
+
+        Memory work is best-effort, so a call that overruns its budget is
+        abandoned: raising here lets the existing degrade paths record it and
+        answer the turn without memory. Without this, one slow call (a wedged
+        prefetch stream, a stuck HTTP retry) blocked the voice client for as
+        long as the backend felt like it — which is how an unanswered tool call
+        once left a session permanently mute.
+        """
+        budget_ms = timeout_ms if timeout_ms is not None else self._config.interactive_timeout_ms
+        budget_s = max(0.001, float(budget_ms) / 1000.0)
+        if self._deadline_pool is None:
+            self._deadline_pool = ThreadPoolExecutor(
+                max_workers=_DEADLINE_POOL_WORKERS,
+                thread_name_prefix="s2s-memory",
+            )
+        future = self._deadline_pool.submit(fn)
+        try:
+            return future.result(timeout=budget_s)
+        except FutureTimeoutError as exc:
+            future.cancel()
+            raise MemoryProviderTimeout(
+                f"memory {method} exceeded its {budget_ms} ms budget"
+            ) from exc
 
     def _default_client_factory(self):
         """Create the client the configured mode calls for."""
@@ -235,4 +295,4 @@ class MemoryProvider:
         logger.warning("memory %s %s failed: %s", error_type, method, exc)
 
 
-__all__ = ["MemoryProvider", "MemoryProviderError"]
+__all__ = ["MemoryProvider", "MemoryProviderError", "MemoryProviderTimeout"]
