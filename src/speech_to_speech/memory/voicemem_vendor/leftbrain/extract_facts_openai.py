@@ -102,6 +102,84 @@ def _is_junk(text: str) -> bool:
     return any(pat in text or pat in low for pat in _JUNK_PATTERNS)
 
 
+#: 用户在原话里**给助手**起名（第二人称）。抓的是名字本身，用来把被翻错的主语改回来。
+#: 「就/以后/从此」这类副词要容掉：「以后你就叫小美吧」也是起名。
+_UTTERANCE_NAMES_ASSISTANT = re.compile(
+    r"(?:你|您)\s*(?:的)?\s*(?:名字|名称|姓名)?\s*(?:就|以后|从今以后|从此|现在)?\s*"
+    r"(?:是|叫|叫做|为)\s*[\"“']?(?P<name>[\w·]{1,20})"
+    r"|(?:your name is|i'?ll call you|i will call you|you are called)\s+"
+    r"(?P<name_en>[A-Za-z][\w' -]{0,29})",
+    re.IGNORECASE,
+)
+
+#: 名字后面紧跟这些词就不再是名字的一部分：「你叫噜噜**你**记住了行不」要把"你"切掉。
+#: 疑问词也在里面——「你叫啥来着」是在**问**名字，不是一个名字。
+_NAME_STOP = re.compile(
+    r"[，。！？、,.;:!?\s]|你|我|他|她|记|要|请|别|吧|吗|呢|啊|哦|呀|么|啥|谁|哪|来着|怎么|什么"
+)
+
+#: 用户原话里在说**自己**的名字（第一人称）。只要出现就绝不改动抽取结果——那是真事实。
+_UTTERANCE_NAMES_USER = re.compile(
+    r"我\s*(?:的)?\s*(?:名字|名称|姓名)\s*(?:是|叫|叫做|为)|我\s*叫|"
+    r"my name is|i'?m called|call me\b",
+    re.IGNORECASE,
+)
+
+#: 抽取结果把主语写成"用户的名字/用户名"的几种说法。只有这一种形状会被纠正——
+#: 别的一律不动，避免误伤（名字之外的主语翻转先靠提示词，观察到了再按词面补）。
+#: `名` 单字要收：模型也写"用户名为 X"。
+_MEMORY_ASSERTS_USER_NAME = re.compile(
+    r"用户\s*(?:的)?\s*(?:名字|名称|姓名|名)\s*(?:是|叫|叫做|为)|用户\s*叫\s*\S|"
+    r"user'?s?\s+name\s+is|the user is called|user is called|user goes by|the user goes by",
+    re.IGNORECASE,
+)
+
+_CJK = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _assistant_name_in(utterance: str) -> str:
+    """原话里「你叫 X」的 X；没有就返回空串。"""
+    match = _UTTERANCE_NAMES_ASSISTANT.search(utterance or "")
+    if not match:
+        return ""
+    raw = match.group("name") or match.group("name_en") or ""
+    return _NAME_STOP.split(raw.strip().strip("\"'“”"), 1)[0].strip()
+
+
+def _fix_flipped_name_subject(item: dict[str, Any]) -> str:
+    """把「用户的名字是 X」改回「助手叫 X」——前提是原话确实在给助手起名。
+
+    为什么按词面兜底而不是只靠提示词：`_JUNK_PATTERNS` 那段记着同一条教训——上游
+    提示词开篇就是"漏抽就是丢上下文"，addendum 里的规则压不过它。这里实测也确实
+    翻车：用户说「你叫噜噜你记住了行不」，抽出来「用户的名字是噜噜」，而这条错误
+    记忆排检索第一，之后每次问「你叫什么呀」都被它带偏。
+
+    为什么是"改主语"而不是"丢掉这条"：这是用户明确想让助手记住的事（"你记住了行不"），
+    丢掉等于名字永远记不住。改完仍然是 `attributed_to="user"`——`role=assistant`
+    的记忆默认不召回（见 mem0_backend_store 里 `flt["role"] = {"ne": "assistant"}`），
+    而 `asks_about_assistant("你叫什么呀")` 为假，标成"助手说过的话"反而查不到。
+
+    条件收得很紧：原话里有第二人称起名 + 原话里没有第一人称自报名字 + 抽取结果是在
+    断言"用户的名字"。任何一条不满足就原样返回。
+    """
+    text = str(item.get("text") or "").strip()
+    if not text or not _MEMORY_ASSERTS_USER_NAME.search(text):
+        return text
+    utterance = _MERGED_UTTERANCE.get("text", "")
+    if not utterance or _UTTERANCE_NAMES_USER.search(utterance):
+        return text
+    name = _assistant_name_in(utterance)
+    if not name:
+        return text
+    chinese = bool(_CJK.search(text))
+    fixed = f"助手叫{name}" if chinese else f"The assistant is called {name}"
+    item["text"] = fixed
+    if item.get("attribute"):
+        item["attribute"] = "助手的名字" if chinese else "Assistant's name"
+    print(f"[extract] 主语纠正（对助手说的话差点记成用户事实）：{text[:36]} → {fixed}", flush=True)
+    return fixed
+
+
 def _strip_request_clause(text: str) -> str:
     """一条 memory 里既有长期事实、又有一次性请求时，把请求那半句切掉。
 
@@ -146,6 +224,8 @@ def parse_additive_memory_response(raw_json: str) -> list[ExtractedAdditiveMemor
             else:
                 print(f"[extract] 丢弃（助手自己的话/一次性请求）：{t[:40]}", flush=True)
                 continue
+        # 主语守卫：把「用户的名字是噜噜」改回「助手叫噜噜」（见 _fix_flipped_name_subject）。
+        t = _fix_flipped_name_subject(item)
         # 合并调用多带回来的标注：暂存给下游的 annotator 用，省掉那次 LLM 调用。
         # 字段缺了就什么都不存，annotator 查不到会照旧自己调一次。
         if any(k in item for k in ("slot", "entities", "relations")):
@@ -263,7 +343,36 @@ For each memory object, ALSO output an "attribute" field (string):
   - "User lives in Clementi" -> "attribute": "User's residence"
   - "User's sister Jiahui is in her final year of high school" -> "attribute": "Jiahui's school year"
 - If the memory is an event, experience, or one-off narrative ("User went hiking last Sunday", "User had a fight with a coworker"), set "attribute" to "".
-- Keep the subject name explicit ("User" for the account owner, the person's name otherwise). Keep it short (2-6 words). Write it in English regardless of the memory language.
+- Keep the subject name explicit ("User" for the account owner, "the assistant"/"助手" when the memory is about the assistant, the person's name otherwise). Keep it short (2-6 words). Write it in English regardless of the memory language.
+"""
+
+
+#: 第二人称语句的归属：转写里只有用户说的话、没有说话人标签，所以「你」永远是助手。
+#: 模型在这里翻过一次车：用户说「你叫噜噜你记住了行不」（给助手起名），抽出来的是
+#: 「用户的名字是噜噜」——主语被翻到用户头上，于是之后问「你叫什么呀」永远答不出来，
+#: 而且这条错误记忆还排在检索第一。
+_SUBJECT_ADDENDUM = """
+
+# WHOSE FACT IS THIS? (second person = the assistant)
+
+The transcript contains only what the user said, with no speaker labels, so
+"你" / "you" always means the assistant. A statement about the assistant is NOT
+a fact about the user, and the subject must never be flipped:
+
+- "你叫噜噜" / "your name is Lulu" -> "助手叫噜噜" / "The assistant is called Lulu".
+  NEVER "用户的名字是噜噜": that says the user is called Lulu.
+- "你以后叫我老板" -> the user is choosing how to be addressed, so this one IS about
+  the user: "用户希望被称呼为老板". Keep 用户 / the user as the subject.
+- "你上次推荐的那家店我去吃了" -> about the user's own experience:
+  "用户去吃了助手推荐的那家店". Addressing the assistant does not make the
+  sentence about the assistant; ask who the statement describes.
+- "你要记得提醒我喝水" -> a standing instruction to the assistant, not a habit of the
+  user: "用户要求助手提醒喝水" (or skip it). Never "用户习惯每天喝水".
+
+Rule of thumb: after writing a memory, ask who it is about. About the assistant
+-> subject 助手 / the assistant. Describes the user's own life (even when the
+sentence says 你) -> subject 用户 / the user. A second-person sentence must never
+be turned into a fact about the user.
 """
 
 
@@ -272,7 +381,8 @@ class OpenAIMem0V3AdditiveExtractor:
 
     def __init__(self, config: OpenAIAdditiveExtractorConfig | None = None) -> None:
         self._cfg = config or OpenAIAdditiveExtractorConfig()
-        self._system = load_additive_system_prompt() + _LANGUAGE_RULE + _ATTRIBUTE_ADDENDUM + _VOICE_ADDENDUM
+        self._system = (load_additive_system_prompt() + _LANGUAGE_RULE + _ATTRIBUTE_ADDENDUM
+                        + _VOICE_ADDENDUM + _SUBJECT_ADDENDUM)
 
     def extract(
         self,
@@ -323,13 +433,14 @@ class OpenAIMem0V3AdditiveExtractor:
         # 右脑于是每轮都拿到空的，一个节点都长不出来。见 merged_extraction。
         from speech_to_speech.memory.voicemem_vendor.leftbrain import merged_extraction
         system = self._system
+        # 原话：右脑 traits 拿它做 key；主语守卫（_fix_flipped_name_subject）也要靠它
+        # 判断这句到底在说谁。合并模式关掉时以前会清空，于是守卫拿不到原话——改成
+        # 无论合并模式开没开都留着。
+        _MERGED_UTTERANCE["text"] = " ".join(
+            (m.get("content") or "") for m in new_messages
+            if (m.get("role") or "user") != "assistant").strip()
         if merged_extraction.enabled():
             user_content = user_content + merged_extraction.prompt_addendum()
-            _MERGED_UTTERANCE["text"] = " ".join(
-                (m.get("content") or "") for m in new_messages
-                if (m.get("role") or "user") != "assistant").strip()
-        else:
-            _MERGED_UTTERANCE.pop("text", None)
 
         resp = create_chat_completion(client, base_url=self._cfg.base_url,
             model=self._cfg.resolved_model(),
