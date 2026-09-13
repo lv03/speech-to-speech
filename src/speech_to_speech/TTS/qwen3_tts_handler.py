@@ -52,7 +52,22 @@ DEFAULT_REF_TEXT = "I'm confused why some people have super short timelines, yet
 DEFAULT_FASTER_STREAMING_CHUNK_SIZE = 8
 DEFAULT_MLX_STREAMING_CHUNK_SIZE = 4
 DEFAULT_QWEN3_TTS_MAX_NEW_TOKENS = 1536
-MIN_QWEN3_TTS_UTTERANCE_TOKENS = 360
+#: 短句的兜底预算（codec token）。**旧值是 360（= 28.8 秒）**，它是 2026-09-13 那次
+#: "回答完了还有 20 秒死寂"的放大器：模型偶尔漏掉结束标记时会一直解码到预算用光，多出来的
+#: 全是听不见的填充。实测 33 字的回复生成出 28.75 秒音频，用户只听到回复本身。
+#: 90 token ≈ 7.2 秒，仍高于任何短句的真实语速（中文实测 ~4.3 字/秒 → 7.2 秒 ≈ 31 字），
+#: 但把一次漏标的代价从 21 秒压到几秒。长句不受影响（估计值本来就高于这个下限）。
+MIN_QWEN3_TTS_UTTERANCE_TOKENS = 90
+#: 看门狗：生成时长超过"估计 × 1.6 + 1.5 秒"就停掉这一次合成。
+#: 正常合成的音频总是低于估计值（实测比值 0.71–1.34），所以 1.6 倍不会误杀；一旦模型跑飞
+#: 就立刻止损并留下一条可诊断的 warning，而不是等预算用光。
+QWEN3_TTS_WATCHDOG_FACTOR = 1.6
+QWEN3_TTS_WATCHDOG_SLACK_S = 1.5
+#: "模型没吐结束标记、一直解码到预算上限"的判据：音频达到预算的 95% 以上。
+#: 2026-09-13 实测：三次命中上限的合成都落在 99.8–99.9%（6.03s→watchdog 截断、17.56/17.60、
+#: 41.23/41.28），而正常停下来的合成只用到预算的 38–79%。历史上那 5 次 28.75s 也都是
+#: 28.75/28.80 = 99.8%。这条判据比"音频/估计"更可靠（正常合成也会到 1.35–1.39 倍）。
+QWEN3_TTS_BUDGET_EXHAUSTED_FRACTION = 0.95
 VALID_MLX_QUANTIZATION_SUFFIXES = ("bf16", "4bit", "6bit", "8bit")
 VALID_GGML_QUANTIZATIONS = ("BF16", "Q8_0", "Q4_K_M", "F32")
 VALID_FASTER_BACKENDS = ("ggml", "torch")
@@ -693,6 +708,42 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
     def _to_int16(self, audio: np.ndarray) -> np.ndarray:
         return np.clip(audio * 32768, -32768, 32767).astype(np.int16)
 
+    def _estimate_seconds(self, text: Optional[str]) -> float:
+        """这句话按语速估算要说多久（秒）。空文本返回 0。"""
+        text = (text or "").strip()
+        if not text:
+            return 0.0
+        word_count = len(re.findall(r"\w+", text, flags=re.UNICODE))
+        char_count = len(re.sub(r"\s+", "", text))
+        cjk_char_count = len(CJK_CHARACTER_PATTERN.findall(text))
+        word_seconds = word_count / ESTIMATED_QWEN3_WORDS_PER_SECOND if word_count else 0.0
+        char_seconds = char_count / ESTIMATED_QWEN3_CHARS_PER_SECOND if char_count else 0.0
+        cjk_seconds = cjk_char_count / ESTIMATED_QWEN3_CJK_CHARS_PER_SECOND if cjk_char_count else 0.0
+        punctuation_count = sum(unicodedata.category(ch).startswith("P") for ch in text)
+        return (
+            max(word_seconds, char_seconds, cjk_seconds)
+            + punctuation_count * QWEN3_PUNCTUATION_PAUSE_SECONDS
+            + QWEN3_BASE_PROMPT_SECONDS
+        )
+
+    def _generation_diagnostics(self, text: Optional[str], max_new_tokens: int) -> dict[str, Any]:
+        """这次合成的文本量 / 预算 / 看门狗阈值（日志与看门狗共用同一份判断）。
+
+        日志里带上它们是因为旧日志只有耗时和 RTF，根本看不出异常：28.75s 那次从日志上
+        完全正常，而回答只有 33 个字。顺带把 speaker / lang 记进去——失控成簇出现，说明
+        很可能是某个会持续下去的状态（说话人、语言判定）被弄坏了，得在事发那一刻留证。
+        """
+        cleaned = (text or "").strip()
+        chars = len(re.sub(r"\s+", "", cleaned))
+        estimated = self._estimate_seconds(cleaned)
+        return {
+            "note": (f"; text {chars} chars, estimated {estimated:.1f}s, budget {max_new_tokens} tok"),
+            "estimated_seconds": estimated,
+            "watchdog_seconds": estimated * QWEN3_TTS_WATCHDOG_FACTOR + QWEN3_TTS_WATCHDOG_SLACK_S,
+            "budget_tokens": max_new_tokens,
+            "budget_seconds": max_new_tokens / MLX_STREAMING_TOKENS_PER_SECOND,
+        }
+
     def _estimate_max_new_tokens(self, text: Optional[str]) -> int:
         text = (text or "").strip()
         chunk_size = max(1, int(getattr(self, "streaming_chunk_size", 1)))
@@ -701,18 +752,9 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
         if not text:
             return min(configured_cap, MIN_QWEN3_TTS_UTTERANCE_TOKENS)
 
-        word_count = len(re.findall(r"\w+", text, flags=re.UNICODE))
-        char_count = len(re.sub(r"\s+", "", text))
-        cjk_char_count = len(CJK_CHARACTER_PATTERN.findall(text))
-        word_seconds = word_count / ESTIMATED_QWEN3_WORDS_PER_SECOND if word_count else 0.0
-        char_seconds = char_count / ESTIMATED_QWEN3_CHARS_PER_SECOND if char_count else 0.0
-        cjk_seconds = cjk_char_count / ESTIMATED_QWEN3_CJK_CHARS_PER_SECOND if cjk_char_count else 0.0
-        punctuation_count = sum(unicodedata.category(ch).startswith("P") for ch in text)
-        punctuation_seconds = punctuation_count * QWEN3_PUNCTUATION_PAUSE_SECONDS
-        estimated_seconds = (
-            max(word_seconds, char_seconds, cjk_seconds) + punctuation_seconds + QWEN3_BASE_PROMPT_SECONDS
+        estimated_tokens = math.ceil(
+            self._estimate_seconds(text) * MLX_STREAMING_TOKENS_PER_SECOND * QWEN3_TOKEN_SAFETY_MARGIN
         )
-        estimated_tokens = math.ceil(estimated_seconds * MLX_STREAMING_TOKENS_PER_SECOND * QWEN3_TOKEN_SAFETY_MARGIN)
         aligned_tokens = max(
             chunk_size,
             math.ceil(estimated_tokens / chunk_size) * chunk_size,
@@ -730,11 +772,10 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
             )
 
         logger.debug(
-            "Qwen3-TTS using max_new_tokens=%d for utterance with %d words, %d chars, and %d CJK chars",
+            "Qwen3-TTS using max_new_tokens=%d for a %d-character utterance (estimated %.1fs)",
             resolved_tokens,
-            word_count,
-            char_count,
-            cjk_char_count,
+            len(text),
+            self._estimate_seconds(text),
         )
         return resolved_tokens
 
@@ -773,8 +814,28 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
         sr = getattr(item, "sample_rate", None) or PIPELINE_SR
         return audio_chunk, sr
 
-    def _stream(self, gen: Any, label: str) -> Iterator[bytes | np.ndarray]:
-        """Common streaming loop: log TTFA and RTF, yield int16 chunks."""
+    def _stream(
+        self,
+        gen: Any,
+        label: str,
+        *,
+        note: str = "",
+        estimated_seconds: float | None = None,
+        watchdog_seconds: float | None = None,
+        budget_tokens: int | None = None,
+        budget_seconds: float | None = None,
+    ) -> Iterator[bytes | np.ndarray]:
+        """Common streaming loop: log TTFA and RTF, yield int16 chunks.
+
+        ``watchdog_seconds`` 是"这次合成跑飞了"的上限。正常合成的音频时长总是低于估计值
+        （实测比值 0.71–1.34），所以超过"估计 × 1.6 + 1.5 秒"只可能是模型漏掉了结束标记、
+        在往预算上限空转——多出来的全是听不见的填充。这时停掉这一次合成并留一条 warning：
+        2026-09-13 实测 33 字的回复生成了 28.75 秒音频，用户只听到回答本身，剩下的时间
+        里 MLX 锁和播放通道一直被占着。
+
+        ``budget_seconds`` 用来识别**预算先兜住**的那种跑飞（看门狗阈值高于预算时）：
+        音频用满预算就说明模型同样没吐结束标记，只是被上限截住了。
+        """
         cancel_gen = self.cancel_scope.generation if self.cancel_scope else None
         start = perf_counter()
         total_samples = 0
@@ -817,6 +878,17 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
                 total_samples += self.blocksize
             leftover = audio_chunk[n:]
 
+            if watchdog_seconds is not None and total_samples / PIPELINE_SR > watchdog_seconds:
+                logger.warning(
+                    "Qwen3-TTS watchdog: stopped this synthesis at %.2fs "
+                    "(estimated %.2fs%s) — the model never emitted end-of-speech, so the rest "
+                    "would have been inaudible padding",
+                    total_samples / PIPELINE_SR,
+                    estimated_seconds if estimated_seconds is not None else float("nan"),
+                    note,
+                )
+                break
+
         if len(leftover) > 0:
             chunk = np.pad(leftover, (0, self.blocksize - len(leftover)))
             yield chunk
@@ -825,8 +897,41 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
         generation_time = perf_counter() - start
         audio_duration = total_samples / PIPELINE_SR
         rtf = audio_duration / generation_time if generation_time > 0 else 0
+        # 判据一（可靠）：用满预算 —— 模型没吐结束标记，被上限截住了。实测命中的合成落在
+        # 预算的 99.8–99.9%，而正常停下来的只用到 38–79%；历史上那 5 次 28.75s 也全是
+        # 28.75/28.80。这比"音频/估计"可靠得多（正常合成也会到 1.35–1.39 倍）。
+        exhausted = (
+            budget_seconds is not None
+            and budget_seconds > 0
+            and audio_duration >= budget_seconds * QWEN3_TTS_BUDGET_EXHAUSTED_FRACTION
+        )
+        # 判据二（兜底）：看门狗没触发但音频明显超出估计，说明同样没停下来。
+        suspect_ratio = (
+            estimated_seconds is not None and estimated_seconds > 0 and audio_duration > estimated_seconds * 2.0
+        )
+        if exhausted:
+            logger.warning(
+                "Qwen3-TTS hit the token budget (%s tok = %.2fs) after %.2fs of audio for an "
+                "estimated %.2fs%s — the model never emitted end-of-speech, so the tail is "
+                "inaudible padding and the reply was cut at the cap",
+                budget_tokens,
+                budget_seconds,
+                audio_duration,
+                estimated_seconds if estimated_seconds is not None else float("nan"),
+                note,
+            )
+        elif suspect_ratio:
+            logger.warning(
+                "Qwen3-TTS produced %.2fs of audio for an estimated %.2fs%s — the model most "
+                "likely never emitted end-of-speech, so the tail is inaudible padding",
+                audio_duration,
+                estimated_seconds,
+                note,
+            )
+        flag = " SUSPECT-budget" if exhausted else (" SUSPECT-no-eos" if suspect_ratio else "")
         logger.info(
-            f"Qwen3-TTS generated {audio_duration:.2f}s audio in {generation_time:.2f}s (RTF: {rtf:.2f}, {label})"
+            f"Qwen3-TTS generated {audio_duration:.2f}s audio in {generation_time:.2f}s "
+            f"(RTF: {rtf:.2f}, {label}{note}{flag})"
         )
 
     def _coalesce_pending_tts_input(self, current_input: TTSInput) -> tuple[str, Optional[str]]:
@@ -1029,6 +1134,8 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
         max_tokens: int,
         **generation_kwargs: Any,
     ) -> Iterator[bytes | np.ndarray]:
+        # 诊断/看门狗都用这次要合成的文本，各条 mlx 路径都把它放在 kwargs 里传进来。
+        diagnostics = self._generation_diagnostics(generation_kwargs.get("text"), max_tokens)
         with MLXLockContext(handler_name="Qwen3TTS", timeout=10.0) as acquired:
             if not acquired:
                 raise TimeoutError("Timed out waiting for MLX lock")
@@ -1038,6 +1145,7 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
                     **generation_kwargs,
                 ),
                 label=label,
+                **diagnostics,
             )
 
     def _process_voice_clone(self, text: str) -> Iterator[bytes | np.ndarray]:
@@ -1075,6 +1183,7 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
                     non_streaming_mode=self._faster_non_streaming_mode(),
                 ),
                 label="voice_clone_parity" if self.parity_mode else "voice_clone",
+                **self._generation_diagnostics(text, utterance_max_new_tokens),
             )
 
     def _process_custom_voice(self, text: str) -> Iterator[bytes | np.ndarray]:
@@ -1110,6 +1219,7 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
                     non_streaming_mode=self._faster_non_streaming_mode(),
                 ),
                 label="custom_voice",
+                **self._generation_diagnostics(text, utterance_max_new_tokens),
             )
 
     def _process_voice_design(self, text: str) -> Iterator[bytes | np.ndarray]:
@@ -1136,6 +1246,7 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
                     non_streaming_mode=self._faster_non_streaming_mode(),
                 ),
                 label="voice_design",
+                **self._generation_diagnostics(text, utterance_max_new_tokens),
             )
 
     def on_session_end(self) -> None:

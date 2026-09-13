@@ -19,6 +19,11 @@ def _audible_stream_chunk():
     return np.full(512, 0.1, dtype=np.float32)
 
 
+def _stream_item(samples: int = 512):
+    """_stream 认的形状：``(audio, sample_rate, timing)`` 三元组。"""
+    return (np.full(samples, 0.1, dtype=np.float32), 16000, {})
+
+
 def test_setup_uses_mlx_backend_on_darwin_and_maps_qwen_repo_ids(monkeypatch):
     recorded = {}
 
@@ -1149,7 +1154,7 @@ def test_estimate_max_new_tokens_scales_with_utterance_length():
     long_text = " ".join(["This is a deliberately long sentence for the Qwen3 TTS budget estimator."] * 12)
     long_budget = handler._estimate_max_new_tokens(long_text)
 
-    assert short_budget == 360
+    assert short_budget == qwen3_tts_module.MIN_QWEN3_TTS_UTTERANCE_TOKENS
     assert long_budget > short_budget
     assert long_budget % handler.streaming_chunk_size == 0
     assert long_budget <= handler.max_new_tokens
@@ -1168,7 +1173,7 @@ def test_estimate_max_new_tokens_uses_cjk_speaking_rate():
         "的氛围，上海会是个很吸引人的地方。你想了解哪方面的具体信息呢？"
     )
 
-    assert handler._estimate_max_new_tokens(short_text) == 360
+    assert handler._estimate_max_new_tokens(short_text) == qwen3_tts_module.MIN_QWEN3_TTS_UTTERANCE_TOKENS
     assert handler._estimate_max_new_tokens(long_text) == 576
 
 
@@ -1343,3 +1348,116 @@ def test_synthesize_defaults_empty_text_to_hello():
     list(handler.synthesize("   "))
 
     assert produced == ["Hello."]
+
+
+# ── 合成跑飞（模型没吐结束标记）的止损与诊断 ─────────────────────────────────
+
+
+def _diagnostics_handler() -> Qwen3TTSHandler:
+    handler = object.__new__(Qwen3TTSHandler)
+    handler.streaming_chunk_size = 4
+    handler.max_new_tokens = 1536
+    handler.speaker = "Aiden"
+    handler.language = "auto"
+    handler.instruct = None
+    handler.blocksize = 512
+    handler.cancel_scope = None
+    return handler
+
+
+def test_short_utterances_get_a_proportional_budget_not_a_28_second_floor():
+    """旧下限 360 token = 28.8 秒：33 字的回复一旦漏吐结束标记就会生成 28.75 秒音频。
+
+    那是"回答完了还有 20 秒死寂"的直接原因，所以短句的兜底必须按文本量来，而不是固定
+    28.8 秒。
+    """
+    handler = _diagnostics_handler()
+    text = "抱歉哈， 刚才冒了句英文出来，是我的疏忽。 要继续看农业政策的内容吗？"
+
+    budget = handler._estimate_max_new_tokens(text)
+
+    assert budget < 360, "33 字的回复不该被允许生成 28.8 秒音频"
+    assert budget / 12.5 > handler._estimate_seconds(text), "预算仍要覆盖估计时长"
+    # 极短句只受下限约束，而那个下限本身也要是"几秒"量级。
+    assert handler._estimate_max_new_tokens("好的") == qwen3_tts_module.MIN_QWEN3_TTS_UTTERANCE_TOKENS
+    assert qwen3_tts_module.MIN_QWEN3_TTS_UTTERANCE_TOKENS / 12.5 < 10.0
+
+
+def test_the_watchdog_stops_a_runaway_synthesis(caplog):
+    """看门狗：生成时长超过"估计 ×1.6 + 1.5s"就停，并留下可诊断的 warning。"""
+
+    handler = _diagnostics_handler()
+    text = "好的"
+    diagnostics = handler._generation_diagnostics(text, handler._estimate_max_new_tokens(text))
+    # 模拟模型停不下来：一直吐听得见的音频块（512 样本 @16k = 32ms/块）
+    endless = (_stream_item() for _ in range(10_000))
+
+    with caplog.at_level(logging.WARNING, logger=qwen3_tts_module.__name__):
+        produced = list(handler._stream(endless, label="test", **diagnostics))
+
+    seconds = sum(len(chunk) for chunk in produced) / 16000
+    assert seconds < 6.0, f"看门狗没有止损：{seconds:.2f}s"
+    assert any("watchdog" in record.message for record in caplog.records)
+    assert any("never emitted end-of-speech" in record.message for record in caplog.records)
+
+
+def test_a_normal_synthesis_is_never_flagged(caplog):
+    """正常合成（音频短于估计）不能被看门狗或 SUSPECT 标记碰到。"""
+
+    handler = _diagnostics_handler()
+    text = "我在听呢，你想聊点什么？"
+    diagnostics = handler._generation_diagnostics(text, handler._estimate_max_new_tokens(text))
+    # 1.8 秒音频：正好是这类短句的真实时长
+    normal = (_stream_item() for _ in range(int(1.8 * 16000 / 512)))
+
+    with caplog.at_level(logging.WARNING, logger=qwen3_tts_module.__name__):
+        produced = list(handler._stream(normal, label="test", **diagnostics))
+
+    assert sum(len(chunk) for chunk in produced) / 16000 == pytest.approx(1.8, abs=0.05)
+    assert not [record for record in caplog.records if "watchdog" in record.message]
+    assert not [record for record in caplog.records if "SUSPECT" in record.message]
+
+
+def test_the_summary_line_carries_text_length_estimate_and_flag(caplog):
+    """旧日志只有耗时和 RTF，28.75s 那次从日志上完全看不出异常。"""
+
+    handler = _diagnostics_handler()
+    text = "抱歉哈， 刚才冒了句英文出来，是我的疏忽。 要继续看农业政策的内容吗？"
+    diagnostics = handler._generation_diagnostics(text, handler._estimate_max_new_tokens(text))
+    runaway = (_stream_item() for _ in range(int(30 * 16000 / 512)))
+
+    with caplog.at_level(logging.INFO, logger=qwen3_tts_module.__name__):
+        list(handler._stream(runaway, label="custom_voice_mlx", **diagnostics))
+
+    summary = next(r.message for r in caplog.records if "generated" in r.message)
+    assert "text 33 chars" in summary
+    assert "estimated" in summary and "budget" in summary
+    assert "SUSPECT" in summary
+    assert any("never emitted end-of-speech" in r.message for r in caplog.records)
+
+
+def test_a_synthesis_that_reaches_the_budget_is_flagged(caplog):
+    """可靠判据：音频用满预算（实测 99.8–99.9%）＝ 模型没吐结束标记。
+
+    这条判据只在**预算先兜住**时适用（长文本：预算 41.3s 低于看门狗阈值 50.3s；短句相反，
+    由看门狗截断）。正常停下来的合成只用到预算的 38–79%，所以几乎不会误报——历史上那 5 次
+    28.75s 全都是 28.75/28.80。
+    """
+
+    handler = _diagnostics_handler()
+    text = "你的知识库里农业政策主要分两大主题。" * 8
+    budget = handler._estimate_max_new_tokens(text)
+    diagnostics = handler._generation_diagnostics(text, budget)
+    assert diagnostics["watchdog_seconds"] > diagnostics["budget_seconds"], "本用例要求预算先兜住"
+    # 模型停不下来：把预算整个用满（真实模型就是这样被 max_tokens 截住的）
+    frames = int(diagnostics["budget_seconds"] * 16000 / 512)
+    runaway = (_stream_item() for _ in range(frames))
+
+    with caplog.at_level(logging.INFO, logger=qwen3_tts_module.__name__):
+        list(handler._stream(runaway, label="custom_voice_mlx", **diagnostics))
+
+    warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("hit the token budget" in m for m in warnings), warnings
+    assert any("never emitted end-of-speech" in m for m in warnings)
+    summary = next(r.message for r in caplog.records if "generated" in r.message)
+    assert "SUSPECT-budget" in summary

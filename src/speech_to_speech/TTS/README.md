@@ -99,6 +99,21 @@ Behavior:
 - Supports MLX quantization overrides on Apple Silicon via `--qwen3_tts_mlx_quantization bf16|4bit|6bit|8bit`.
 - Keeps the existing voice-clone/custom-voice/voice-design handler flow intact.
 - Defaults to the CustomVoice model with speaker `Aiden`, so no reference audio is required. Voice-clone/base models can still use `--qwen3_tts_ref_audio`.
+- Per-synthesis budget is proportional to the text (`_estimate_max_new_tokens`): the estimate
+  (chars/CJK rate + punctuation pauses + 1s base, `×1.35` margin) drives `max_tokens`, with a
+  floor of 90 codec tokens (~7.2s). The floor used to be 360 tokens (~28.8s), which turned a
+  single missed end-of-speech token into ~21s of *inaudible* padding after the reply — the user
+  heard the answer and then dead air while the MLX lock and the playback path stayed busy
+  (2026-09-13: a 33-character reply produced 28.75s of audio).
+- A watchdog stops a synthesis that overruns `estimated × 1.6 + 1.5s` and logs a warning
+  (`Qwen3-TTS watchdog: stopped this synthesis at …`); normal output always lands below the
+  estimate (measured ratios 0.71–1.34), so it cannot clip real speech. If the budget (not the
+  watchdog) binds first, the summary line still carries `SUSPECT-no-eos` plus a warning when the
+  audio exceeds `estimated × 1.6`.
+- Every synthesis logs `text N chars, estimated X s, budget T tok, speaker=…, lang=…` next to the
+  duration and RTF, so a runaway is visible from the log alone. Runaways cluster within a session
+  (a state that stays broken) rather than appearing at random, which is why `speaker`/`lang` are
+  recorded at the moment of failure.
 
 Install notes for Linux GGML:
 - The default PyPI `qwentts-cpp-python` wheel targets CUDA 12.8 and `manylinux_2_39` (for example, Ubuntu 24.04).
