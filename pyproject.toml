@@ -59,7 +59,7 @@ dependencies = [
     "lingua-language-detector>=2.0.2",
     "miniaudio==1.61; platform_system == 'Darwin'",
     "mlx==0.32.0; platform_system == 'Darwin'",
-    "mlx-audio==0.4.7; platform_system == 'Darwin'",
+    "mlx-audio==0.5.3; platform_system == 'Darwin'",
     "mlx-lm==0.31.3; platform_system == 'Darwin'",
     "mlx-metal==0.32.0; platform_system == 'Darwin'",
     "misaki>=0.9.4; platform_system == 'Darwin'",
