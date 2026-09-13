@@ -260,6 +260,24 @@ def test_other_embed_failures_stay_terse(monkeypatch):
     assert str(caught.value) == "QMD embed endpoint failed: ConnectionError"
 
 
+def test_loopback_endpoints_ignore_the_system_proxy():
+    """httpx 默认 trust_env=True，会读 macOS 的**系统**代理设置（不看环境变量）。
+
+    QMD 的嵌入端点是 `http://[::1]:PORT/embed`：走系统代理时被送到本机代理（Clash），
+    代理对回环地址回 502，embedder 如实报 `HTTPStatusError` —— 守护进程明明好好的，
+    记忆却被判成"嵌入不可用"而整体降级，而 `env | grep -i proxy` 里一个字都看不到。
+    """
+    from speech_to_speech.memory.embedder import trust_env_for
+
+    for loopback in ("http://[::1]:63282", "http://127.0.0.1:7890", "http://localhost:8080",
+                     "http://127.0.0.53:9", "http://0.0.0.0:1"):
+        assert trust_env_for(loopback) is False, loopback
+
+    # 远程端点仍然照系统设置走代理（自建 embedding 服务可能需要它）。
+    for remote in ("https://api.deepseek.com", "http://192.168.1.10:8080", "https://hf-mirror.com"):
+        assert trust_env_for(remote) is True, remote
+
+
 
 def test_slow_client_calls_are_abandoned_at_the_budget(tmp_path):
     """Memory work is best-effort: a hanging client must not pin the caller."""
@@ -333,3 +351,131 @@ def test_shutdown_does_not_wait_for_abandoned_calls(tmp_path):
 
     assert time.monotonic() - started < 3.0
     blocked.set()
+
+
+def test_read_calls_use_a_tight_budget_and_coalesce_partials(tmp_path):
+    """Speculative reads must not outlive the turn that wanted them."""
+    import threading
+    import time
+
+    started = threading.Event()
+    release = threading.Event()
+
+    class SlowClient:
+        def __init__(self):
+            self.requests = []
+            self.timeouts = []
+
+        def health(self):
+            return {"ok": True, "backendReady": True}
+
+        def set_permission(self, **_kwargs):
+            return {}
+
+        def request(self, method, params=None, *, timeout_ms=None):
+            self.requests.append(method)
+            self.timeouts.append(timeout_ms)
+            started.set()
+            release.wait(10)
+            return {"context": ""}
+
+        def close(self):
+            return None
+
+    client = SlowClient()
+    # 30s interactive budget: the read path must cap it far below that.
+    instance = MemoryProvider(_config(tmp_path, interactive_timeout_ms=30_000), client=client)
+    instance.set_unlocked(True)
+
+    first = threading.Thread(
+        target=lambda: instance.prefetch_partial(session_id="s", turn_id="t", revision=0, text="我住哪")
+    )
+    first.start()
+    assert started.wait(5)
+
+    started_at = time.monotonic()
+    # A newer partial arrives while the first is still running: dropped, not queued.
+    assert instance.prefetch_partial(session_id="s", turn_id="t", revision=1, text="我住哪里") == ""
+    assert time.monotonic() - started_at < 1.0
+
+    # The final read still waits for the lock, but on the capped budget.
+    final_started = threading.Event()
+
+    def final_call():
+        final_started.set()
+        instance.prefetch_final(session_id="s", turn_id="t", revision=1, text="我住哪里")
+
+    release.set()
+    final_thread = threading.Thread(target=final_call)
+    final_thread.start()
+    final_started.wait(5)
+    first.join(5)
+    final_thread.join(10)
+
+    assert client.requests == ["prefetch_partial", "prefetch_final"]
+    assert all(timeout is not None and timeout <= 4000 for timeout in client.timeouts), client.timeouts
+    instance.close()
+
+
+def test_the_read_budget_can_be_tightened_but_never_widened(tmp_path):
+    """本地链路的 LLM 请求就等在这次读上：调用方要能收紧预算，但天花板不变。
+
+    读多久用户就多听多久静音，所以 LLM handler 传 500ms；而"放宽"是绝不能允许的——
+    读路径的 cap 始终是 ``min(interactive_timeout_ms, 4000)``。
+    """
+
+    class RecordingClient:
+        def __init__(self):
+            self.timeouts: list[int | None] = []
+
+        def health(self):
+            return {"ok": True}
+
+        def set_permission(self, **_kwargs):
+            return {}
+
+        def request(self, method, params=None, *, timeout_ms=None):
+            self.timeouts.append(timeout_ms)
+            return {"context": "我住在杭州"}
+
+        def close(self):
+            return None
+
+    client = RecordingClient()
+    instance = MemoryProvider(_config(tmp_path, interactive_timeout_ms=15_000), client=client)
+    instance.set_unlocked(True)
+
+    instance.prefetch_final(session_id="s", turn_id="t", revision=0, text="我住哪里", budget_ms=500)
+    instance.prefetch_final(session_id="s", turn_id="t", revision=0, text="我住哪里", budget_ms=99_999)
+    instance.prefetch_final(session_id="s", turn_id="t", revision=0, text="我住哪里")
+
+    assert client.timeouts == [500, 4000, 4000]
+    instance.close()
+
+
+def test_timeout_failures_are_reported_with_the_budget(tmp_path):
+    """A timed-out read used to log `prefetch_final failed:` with nothing after it."""
+    from speech_to_speech.memory.vendor_client import VendorClient, VendorClientError
+
+    class WedgedAdapter:
+        def set_permission(self, is_unlocked):
+            del is_unlocked
+
+        def open_prefetch(self):
+            raise TimeoutError()  # empty str(), like asyncio's TimeoutError
+
+    client = VendorClient(
+        memory_root=str(tmp_path / "mem"),
+        extraction_base_url="http://127.0.0.1:9/v1",
+        adapter=WedgedAdapter(),
+        timeout_ms=250,
+    )
+    client.set_permission(unlocked=True)
+
+    with pytest.raises(VendorClientError) as caught:
+        client.request("prefetch_final", {"sessionId": "s", "turnId": "t", "revision": 0, "text": "x"})
+
+    message = str(caught.value)
+    assert message != "prefetch_final failed: "
+    assert "timed out" in message and "0.2s" in message, message
+    client.close()

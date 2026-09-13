@@ -78,6 +78,41 @@ def test_search_accepts_flat_and_nested_vectors(tmp_path):
     assert store.search("q", [], top_k=1) == []
 
 
+def test_reads_from_another_thread_use_their_own_connection(tmp_path):
+    """记忆读取跑在线程池里，写入走 vendor 自己的线程。
+
+    一条连接建在 ``__init__`` 里共用时，换线程的读取会抛
+    ``sqlite3.ProgrammingError: SQLite objects created in a thread can only be used
+    in that same thread``——线上表现为"第一轮读成功、之后每轮 prefetch_final
+    failed"。所以每个线程各拿一条自己的连接。
+    """
+    import threading
+
+    store = _store(tmp_path)
+    store.insert(vectors=[_vector(1.0)], payloads=[{"data": "坚果过敏"}], ids=["a"])
+    created_in_main = store._conn
+
+    seen: dict[str, object] = {}
+
+    def read_in_worker() -> None:
+        try:
+            seen["ids"] = [hit.id for hit in store.search("q", _vector(1.0), top_k=1)]
+            seen["connection"] = store._conn
+        except Exception as exc:  # noqa: BLE001 - 失败本身就是要断言的信号
+            seen["error"] = exc
+
+    worker = threading.Thread(target=read_in_worker)
+    worker.start()
+    worker.join()
+
+    assert "error" not in seen, seen.get("error")
+    assert seen["ids"] == ["a"]
+    assert seen["connection"] is not created_in_main
+    # 主线程那条连接仍然可用（没被别的线程抢走或提前关掉）。
+    assert store.search("q", _vector(1.0), top_k=1)[0].id == "a"
+    store.close()
+
+
 def test_search_filters_on_payload(tmp_path):
     store = _store(tmp_path)
     store.insert(

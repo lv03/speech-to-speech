@@ -158,6 +158,9 @@ class _Mem0EmbedderAdapter:
 _MEM0_CLIENT_CACHE: dict[str, Any] = {}
 _MEM0_CLIENT_CACHE_LOCK = threading.Lock()
 
+#: mem0 只认这一个模型名（词形还原与实体抽取都写死英文小模型），与查询语言无关。
+_SPACY_MODEL = "en_core_web_sm"
+
 
 #: mem0 那几个可选依赖没装时会打 warning，但它们缺了照样能跑（spaCy 只影响
 #: 词形还原、fastembed 只影响 BM25 那一路）。第一次用的人看到三行红字夹着结果，
@@ -174,6 +177,78 @@ def _quiet_optional_deps() -> None:
         logging.getLogger(name).setLevel(logging.WARNING)
     for name in ("mem0.utils.spacy_models", "mem0.vector_stores.qdrant", "mem0.memory.main"):
         logging.getLogger(name).setLevel(logging.ERROR)
+
+
+#: mem0 的词形还原 / 实体抽取在模型缺失时会**在查询路径里联网下载** ``en_core_web_sm``
+#: （``mem0.utils.spacy_models._ensure_model_available`` → ``spacy.cli.download`` →
+#: GitHub releases）。GitHub 不通的机器上那次下载会一直挂在 socket 上，而它发生在
+#: ``Memory.search()`` 的同步路径里：实测每次记忆读取都卡到硬预算（4s / 30s）才被放弃，
+#: 日志上看起来像"检索慢"，实际是一个没人注意的网络下载在等。真凶是用 faulthandler
+#: 抓线程栈抓出来的：
+#:
+#:   mem0/utils/lemmatization.py:30 lemmatize_for_bm25
+#:    → mem0/utils/spacy_models.py:82 get_nlp_lemma
+#:     → spacy/cli/download.py:141 get_compatibility
+#:      → requests.get(...) → ssl.py:1319 do_handshake        ← 就卡在这里
+#:
+#: 模型装了（pyproject 带 ``en-core-web-sm``）就没这回事；没装也**不许在读路径里下**：
+#: 这里把 mem0 的加载器直接标记成"已失败"，它会退回不还原的原文匹配 / 不抽实体，
+#: 都是能跑的降级。等它自己去失败是不行的——挂住的下载不会抛异常，``_load_failed_*``
+#: 永远不会被置位，于是**每一次**检索都重下一次。
+def _never_download_spacy_models() -> None:
+    import logging as _logging
+
+    try:
+        import spacy.util
+        from mem0.utils import spacy_models
+    except Exception:  # noqa: BLE001 - mem0/spaCy 缺失时这条路本来就不用管
+        return
+    try:
+        if spacy.util.is_package(_SPACY_MODEL):
+            return
+    except Exception:  # noqa: BLE001 - 判断不了就当作没装，偏保守
+        pass
+    if getattr(spacy_models, "_load_failed_lemma", False) and getattr(
+        spacy_models, "_load_failed_full", False
+    ):
+        return
+    spacy_models._load_failed_lemma = True
+    spacy_models._load_failed_full = True
+    _logging.getLogger(__name__).warning(
+        "spaCy 模型 %s 没装：mem0 的词形还原退化为原文匹配、实体抽取返回空（都能跑）。"
+        "已阻止它在检索路径里联网下载——GitHub 不通的机器上那会挂住整次读取。"
+        "想装的话看 docs/memory-integration/README.md（PyPI 上那个同名包是空壳，"
+        "真 wheel 在 GitHub releases，本机要经镜像/代理取）。%s",
+        _SPACY_MODEL,
+        _chinese_model_note(),
+    )
+
+
+def _chinese_model_note() -> str:
+    """装了 ``zh_core_web_sm`` 也不代表能用——这句话是给"顺手装个中文模型"的人看的。
+
+    实测（spaCy 3.8）：把 mem0 指向 zh 模型会让**每次检索**都抛
+    ``NotImplementedError: [E894] The 'noun_chunks' syntax iterator is not implemented
+    for language 'zh'``（mem0 的实体抽取遍历 ``doc.noun_chunks``，而中文没有这个迭代器，
+    且 ``extract_entities`` 外面没有 try/except）；它的"词形还原"也拿不到东西——中文模型
+    没有 lemmatizer，``token.lemma_`` 是空串，而 mem0 要求 ``lemma_.isalnum()``，于是
+    整个查询被过滤成空字符串。所以中文内容在这条路上**本来就是零收益**，装 en 模型只是
+    白白多 ~0.9s 冷启动（实测 2.6s → 3.5s）。要真吃中文实体，得先给 mem0 那一步打补丁
+    （跳过 noun_chunks）再换模型，不是装个 wheel 就完事。
+    """
+    try:
+        import spacy.util
+    except Exception:  # noqa: BLE001
+        return ""
+    try:
+        if not spacy.util.is_package("zh_core_web_sm"):
+            return ""
+    except Exception:  # noqa: BLE001
+        return ""
+    return (
+        "注意：这台机器装了 zh_core_web_sm，但 mem0 把模型名写死成 en_core_web_sm，"
+        "而且它的实体抽取依赖 doc.noun_chunks（中文没有，会抛 E894），中文模型不能直接顶上去。"
+    )
 
 
 #: qdrant-client 的 __del__ 在解释器退出时会踩到 sys.meta_path 已清空，抛一段
@@ -220,6 +295,7 @@ class Mem0BackendStore:
                 return
 
             _quiet_optional_deps()
+            _never_download_spacy_models()
 
             from mem0 import Memory
             from mem0.configs.base import MemoryConfig

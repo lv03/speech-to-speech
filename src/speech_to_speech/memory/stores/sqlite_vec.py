@@ -34,6 +34,7 @@ from __future__ import annotations
 import builtins
 import json
 import sqlite3
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
@@ -104,7 +105,9 @@ class SqliteVecStore(VectorStoreBase):
         self.directory = Path(path).expanduser()
         self.directory.mkdir(parents=True, exist_ok=True)
         self.db_path = self.directory / f"{collection_name}.sqlite"
-        self._conn = self._connect()
+        self._local = threading.local()
+        self._connections: list[sqlite3.Connection] = []
+        self._connections_lock = threading.Lock()
         self.create_col(self.embedding_model_dims, on_disk=True)
 
     # ── plumbing ─────────────────────────────────────────────────────────────
@@ -112,11 +115,44 @@ class SqliteVecStore(VectorStoreBase):
     def _connect(self) -> sqlite3.Connection:
         import sqlite_vec
 
-        connection = sqlite3.connect(self.db_path)
+        # check_same_thread=False 只是关掉"必须同线程"的断言，不改变行为：真正保证
+        # 安全的是下面"每个线程一条连接"（外加 close 时可以从别的线程收尾）。
+        connection = sqlite3.connect(self.db_path, check_same_thread=False)
         connection.enable_load_extension(True)
         sqlite_vec.load(connection)
         connection.enable_load_extension(False)
         return connection
+
+    @property
+    def _conn(self) -> sqlite3.Connection:
+        """**当前线程**的 sqlite 连接，按需创建。
+
+        sqlite3 的对象只能由创建它的线程使用，跨线程用会抛
+        ``ProgrammingError: SQLite objects created in a thread can only be used in
+        that same thread``。而记忆读取由 provider 的线程池执行、写入又走 vendor 自己
+        的线程：只建一条连接放在 ``__init__`` 里共用的话，换个线程的第二次读取就炸
+        （实测：主线程那次读成功，第二次读立刻 ProgrammingError，表现为
+        "prefetch_final failed"，记忆等于不可用）。
+        """
+        connection = getattr(self._local, "conn", None)
+        if connection is not None:
+            return connection
+        connection = self._connect()
+        self._local.conn = connection
+        with self._connections_lock:
+            self._connections.append(connection)
+        return connection
+
+    def close(self) -> None:
+        """关掉所有线程建过的连接（幂等）。"""
+        with self._connections_lock:
+            connections, self._connections = self._connections, []
+        self._local = threading.local()
+        for connection in connections:
+            try:
+                connection.close()
+            except Exception:  # noqa: BLE001 - 关闭失败不该再抛出去
+                pass
 
     def _rows(self, sql: str, params: tuple = ()) -> list[dict]:
         cursor = self._conn.execute(sql, params)

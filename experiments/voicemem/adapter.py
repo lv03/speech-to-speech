@@ -50,6 +50,7 @@ if _SRC.is_dir() and str(_SRC) not in sys.path:
 from speech_to_speech.memory.config import VECTOR_STORE_QDRANT, VECTOR_STORE_SQLITE_VEC  # noqa: E402
 from speech_to_speech.memory.embedder import EmbeddingUnavailableError, QmdEmbedder  # noqa: E402
 from speech_to_speech.memory.embedder import embed_cache_resolve as _embed_cache_resolve  # noqa: E402
+from speech_to_speech.memory.embedder import trust_env_for  # noqa: E402
 from speech_to_speech.memory.vector_store_layout import migration_hint, needs_migration  # noqa: E402
 
 logger = logging.getLogger(__name__)
@@ -162,7 +163,10 @@ class RemoteOpenAIEmbedder:
         if self._client is None:
             import httpx
 
-            self._client = httpx.Client(timeout=self.timeout)
+            # 可能是远程 endpoints 服务（照系统代理走），也可能是本机服务
+            # （回环地址必须绕开代理，见 embedder.trust_env_for）。
+            self._client = httpx.Client(timeout=self.timeout,
+                                        trust_env=trust_env_for(self.base_url))
         return self._client
 
     def _post(self, inputs: list[str]) -> list[list[float]]:

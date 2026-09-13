@@ -17,8 +17,29 @@ Design notes:
 from __future__ import annotations
 
 from typing import Any, Callable, Sequence
+from urllib.parse import urlparse
 
 DEFAULT_TIMEOUT_S = 30.0
+
+#: 回环地址的字面量主机名。"本机服务不走代理"这条判断必须覆盖 IPv6 与 0.0.0.0：
+#: 桌面把 QMD 守护进程的地址给成 ``http://[::1]:PORT``。
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1", "0.0.0.0", "[::1]"}
+
+
+def trust_env_for(base_url: str) -> bool:
+    """这个端点的请求要不要交给系统代理（httpx 的 ``trust_env``）。
+
+    httpx 默认 ``trust_env=True``：它会读 **macOS 的系统代理设置**（``_scproxy``，
+    不看环境变量），于是 ``http://[::1]:PORT/embed`` 这种回环请求也会被送到本机代理
+    （Clash 之类，实测 127.0.0.1:7890）。代理对回环地址回 502，embedder 如实翻译成
+    ``QMD embed endpoint failed: HTTPStatusError``——守护进程明明好好的，记忆却被判成
+    "嵌入不可用"而降级；代理一抖，记忆跟着坏。本机进程之间的请求不该经过代理，
+    远程端点（自己的 embedding / LLM 服务）仍然照系统设置走。
+    """
+    host = (urlparse(base_url).hostname or "").lower()
+    if host in _LOOPBACK_HOSTS or host.startswith("127.") or host.endswith(".localhost"):
+        return False
+    return True
 
 
 #: Added by ``desktop/patches/qmd-embed-route.patch``. When the daemon answers
@@ -69,7 +90,8 @@ class QmdEmbedder:
         if self._client is None:
             import httpx
 
-            self._client = httpx.Client(timeout=self.timeout)
+            self._client = httpx.Client(timeout=self.timeout,
+                                        trust_env=trust_env_for(self.base_url))
         return self._client
 
     def _post(self, texts: list[str], *, is_query: bool) -> list[list[float]]:

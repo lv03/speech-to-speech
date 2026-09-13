@@ -29,6 +29,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
+from speech_to_speech.memory.embedder import trust_env_for
+
 FRONTMATTER = re.compile(r"^---\n(.*?)\n---\n(.*)$", re.DOTALL)
 
 
@@ -257,7 +259,9 @@ class QmdMemoryStore:
         if self._client is None:
             import httpx
 
-            self._client = httpx.Client(timeout=self.timeout_s)
+            # 本机 QMD 服务：别把这个回环请求交给系统代理（见 embedder.trust_env_for）
+            self._client = httpx.Client(timeout=self.timeout_s,
+                                        trust_env=trust_env_for(self.query_base_url))
         return self._client
 
     def close(self) -> None:

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import atexit
 import logging
+import threading
 from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
@@ -45,6 +46,13 @@ class MemoryProviderTimeout(RuntimeError):
 #: Memory calls run in this pool so a wedged backend cannot pin the caller.
 _DEADLINE_POOL_WORKERS = 2
 
+#: Reads are speculative: the voice client only waits a couple of seconds for
+#: them, so letting one run for the full interactive budget (30s by default)
+#: just keeps the pool and the backend's event loop busy with work whose result
+#: nobody wants. Measured here: a read that overran its 15s LLM timeout was
+#: retried to ~30s, so every turn had an abandoned read still running.
+_PREFETCH_MAX_TIMEOUT_MS = 4000
+
 
 class MemoryProvider:
     """Prefetch, observe and inject; disabled by default."""
@@ -63,6 +71,10 @@ class MemoryProvider:
         self._client = client
         self._client_factory = client_factory or self._default_client_factory
         self._deadline_pool: ThreadPoolExecutor | None = None
+        #: Guards the speculative read path: one partial prefetch per session at a
+        #: time, and stale ones are dropped instead of queued.
+        self._prefetch_locks: dict[str, threading.Lock] = {}
+        self._prefetch_locks_guard = threading.Lock()
         self._max_chars = int(config.max_context_chars or DEFAULT_MAX_CHARS)
         # The sidecar is a child process; make sure it is stopped even when the
         # session never started (e.g. the voice engine exits right after boot).
@@ -130,11 +142,13 @@ class MemoryProvider:
 
     # ── read path ────────────────────────────────────────────────────────────
 
-    def prefetch_partial(self, *, session_id: str, turn_id: str, revision: int, text: str) -> str:
-        return self._prefetch("prefetch_partial", session_id, turn_id, revision, text)
+    def prefetch_partial(self, *, session_id: str, turn_id: str, revision: int, text: str,
+                         budget_ms: int | None = None) -> str:
+        return self._prefetch("prefetch_partial", session_id, turn_id, revision, text, budget_ms=budget_ms)
 
-    def prefetch_final(self, *, session_id: str, turn_id: str, revision: int, text: str) -> str:
-        return self._prefetch("prefetch_final", session_id, turn_id, revision, text)
+    def prefetch_final(self, *, session_id: str, turn_id: str, revision: int, text: str,
+                       budget_ms: int | None = None) -> str:
+        return self._prefetch("prefetch_final", session_id, turn_id, revision, text, budget_ms=budget_ms)
 
     def build_injection(self, context: str, *, is_user_turn: bool = True) -> InjectionDecision:
         return build_injection(
@@ -202,12 +216,52 @@ class MemoryProvider:
 
     # ── internals ────────────────────────────────────────────────────────────
 
-    def _prefetch(self, method: str, session_id: str, turn_id: str, revision: int, text: str) -> str:
+    def _prefetch(self, method: str, session_id: str, turn_id: str, revision: int, text: str,
+                  *, budget_ms: int | None = None) -> str:
         if not (self.enabled and self._unlocked):
             return ""
         cleaned = (text or "").strip()
         if not cleaned:
             return ""
+        final = method == "prefetch_final"
+        lock = self._prefetch_lock(session_id)
+        if not final and not lock.acquire(blocking=False):
+            # A partial arrives on every transcription delta; the previous one is
+            # still running, and its answer is already stale.
+            logger.debug("memory %s skipped: a speculative read is still running", method)
+            return ""
+        if final:
+            lock.acquire()
+        try:
+            return self._prefetch_with_budget(method, session_id, turn_id, revision, cleaned,
+                                              final=final, budget_ms=budget_ms)
+        finally:
+            lock.release()
+
+    def _prefetch_lock(self, session_id: str) -> threading.Lock:
+        with self._prefetch_locks_guard:
+            lock = self._prefetch_locks.get(session_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._prefetch_locks[session_id] = lock
+            return lock
+
+    def _prefetch_with_budget(
+        self,
+        method: str,
+        session_id: str,
+        turn_id: str,
+        revision: int,
+        cleaned: str,
+        *,
+        final: bool,
+        budget_ms: int | None = None,
+    ) -> str:
+        # 调用方可以**收紧**预算（本地链路的 LLM 请求就等在这一次读上，多等 100ms
+        # 用户就多听 100ms 静音），但绝不能放宽：读路径的天花板始终是
+        # ``min(interactive_timeout_ms, _PREFETCH_MAX_TIMEOUT_MS)``。
+        cap_ms = min(self._config.interactive_timeout_ms, _PREFETCH_MAX_TIMEOUT_MS)
+        budget_ms = cap_ms if budget_ms is None else max(1, min(int(budget_ms), cap_ms))
         try:
             result = self._call(
                 method,
@@ -219,7 +273,9 @@ class MemoryProvider:
                         "revision": int(revision),
                         "text": cleaned,
                     },
+                    timeout_ms=budget_ms,
                 ),
+                timeout_ms=budget_ms,
             )
             self._degraded_reason = ""
             return str(result.get("context", ""))[: self._max_chars]

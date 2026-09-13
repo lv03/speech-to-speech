@@ -57,6 +57,21 @@ _RPC_METHODS = frozenset(
 )
 
 
+def _describe_failure(exc: BaseException, deadline_s: float | None) -> str:
+    """Message for a failed call, never empty.
+
+    ``asyncio``'s TimeoutError stringifies to "" — every timeout used to surface
+    as ``prefetch_final failed: `` with no hint of what happened.
+    """
+    text = str(exc).strip()
+    if text:
+        return f"{type(exc).__name__}: {text}"
+    if isinstance(exc, TimeoutError):
+        budget = f" after {deadline_s:.1f}s" if deadline_s else ""
+        return f"timed out{budget}"
+    return type(exc).__name__
+
+
 class VendorClientError(RuntimeError):
     """Raised when the vendor adapter fails."""
 
@@ -242,7 +257,7 @@ class VendorClient:
             raise
         except Exception as exc:  # noqa: BLE001 - one typed failure for the caller
             self._record_error(exc)
-            raise VendorClientError(f"{method} failed: {exc}") from exc
+            raise VendorClientError(f"{method} failed: {_describe_failure(exc, self._deadline_s)}") from exc
         if method not in ("health", "close", "set_permission"):
             # A working data-path call clears the warning an earlier one raised,
             # so health recovers instead of reporting a stale failure forever.
