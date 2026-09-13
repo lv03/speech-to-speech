@@ -71,6 +71,12 @@ class RealtimeAudioClientConfig:
     #: When set and enabled, this client creates responses locally so it can attach
     #: a per-response memory block; disabled by default.
     memory_provider: Any | None = None
+    #: Local pipelines read memory in the LLM handler instead (see
+    #: ``BaseOpenAICompatibleHandler.memory_provider``): the client learns the final
+    #: transcript from the same server that already dispatched the LLM request, so
+    #: its ``response.create`` always lost the race and the block never reached the
+    #: prompt. With this set the client keeps only the write path (observe/flush).
+    memory_reads_server_side: bool = False
 
     def __post_init__(self) -> None:
         if not 0 <= self.playback_buffer_ms < float("inf"):
@@ -224,10 +230,11 @@ def build_session_update(config: RealtimeAudioClientConfig) -> dict[str, Any]:
         )
 
     turn_detection: dict[str, Any] = {"type": "server_vad", "interrupt_response": True}
-    if getattr(config.memory_provider, "enabled", False):
+    if getattr(config.memory_provider, "enabled", False) and not config.memory_reads_server_side:
         # Memory must ride the response, and the server cannot attach per-response
         # instructions, so the client creates responses itself (server VAD stays
-        # on for barge-in only).
+        # on for barge-in only). Not in local pipelines: there the LLM handler
+        # injects the block, so the server keeps creating responses as usual.
         turn_detection["create_response"] = False
     input_config: dict[str, Any] = {"turn_detection": turn_detection}
     output_config: dict[str, Any] = {}
@@ -967,17 +974,23 @@ class _MemoryTurnHandler:
     created here, with the memory block attached when the policy allows it.
     """
 
-    def __init__(self, conn: Any, provider: Any) -> None:
+    def __init__(self, conn: Any, provider: Any, *, reads_locally: bool = True) -> None:
         from speech_to_speech.memory.bridge import MemoryBridge
 
         self._conn = conn
         self._bridge = MemoryBridge(provider)
         self._partials: dict[str, str] = {}
         self._response_active = False
+        #: False in local pipelines: the LLM handler reads memory itself, so this
+        #: handler only feeds the write path — reading here would double the work
+        #: and (before) produce a response.create that always lost the race.
+        self._reads_locally = reads_locally
 
     async def handle_event(self, event: Any) -> None:
         event_type = getattr(event, "type", "")
         if event_type == "conversation.item.input_audio_transcription.delta":
+            if not self._reads_locally:
+                return
             item_id = str(getattr(event, "item_id", "") or "")
             text = self._partials.get(item_id, "") + (getattr(event, "delta", "") or "")
             self._partials[item_id] = text
@@ -986,6 +999,11 @@ class _MemoryTurnHandler:
             item_id = str(getattr(event, "item_id", "") or "")
             transcript = getattr(event, "transcript", "") or ""
             self._partials.pop(item_id, None)
+            if not self._reads_locally:
+                await self._within_budget(
+                    "observe", self._bridge.observe_final(item_id=item_id, text=transcript)
+                )
+                return
             decision = await self._within_budget(
                 "prefetch_final", self._bridge.on_final(item_id=item_id, text=transcript)
             )
@@ -1076,7 +1094,8 @@ async def _run_audio_session(
             )
 
     memory_handler = (
-        _MemoryTurnHandler(conn, config.memory_provider)
+        _MemoryTurnHandler(conn, config.memory_provider,
+                           reads_locally=not config.memory_reads_server_side)
         if getattr(config.memory_provider, "enabled", False)
         else None
     )

@@ -5,6 +5,7 @@ import io
 import ipaddress
 import logging
 import os
+import time
 import wave
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Generator, Iterator
@@ -107,6 +108,48 @@ RequestFn = Callable[[Any, dict[str, Any]], Any]
 EventIteratorFn = Callable[[Any], Iterator[ProviderEvent]]
 
 
+#: 记忆读取在 LLM 请求路径上的默认预算（毫秒）。这一次读取是**同步**等在最前面的：读多久，
+#: 用户就多听多久静音。实测热读 117–462ms、进程内首次约 1.7s，500ms 覆盖绝大多数轮次；
+#: 超时就这一轮没有记忆（照旧一行 warning），绝不把整轮拖住。
+MEMORY_TURN_BUDGET_MS_DEFAULT = 500
+
+
+def memory_turn_budget_ms() -> int:
+    """当前生效的记忆预算：``S2S_MEMORY_TURN_BUDGET_MS`` → 默认 500ms。
+
+    每次现读环境变量（不在 import 时定死）：它是个"实测调参用"的旋钮——读多久用户就多听
+    多久静音，得能在真机上改完重启就生效，而不是改代码重装。
+    """
+    raw = (os.environ.get("S2S_MEMORY_TURN_BUDGET_MS") or "").strip()
+    if not raw:
+        return MEMORY_TURN_BUDGET_MS_DEFAULT
+    try:
+        value = int(raw)
+    except ValueError:
+        return MEMORY_TURN_BUDGET_MS_DEFAULT
+    return value if value > 0 else MEMORY_TURN_BUDGET_MS_DEFAULT
+
+
+def _latest_user_text(items: Any) -> str:
+    """最后一个 input item 的用户文本；不是用户轮就返回空串。
+
+    只看**最后一个** item：工具回填轮的最后一项是 ``function_call_output``，往那里注入
+    记忆会插错位置（``inject_into_messages`` 会去找"最后一条 user 消息"，那是上一轮的）。
+    """
+    if not isinstance(items, list) or not items:
+        return ""
+    last = items[-1]
+    if not isinstance(last, dict) or last.get("role") != "user":
+        return ""
+    content = last.get("content")
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts = [part.get("text") for part in content if isinstance(part, dict) and isinstance(part.get("text"), str)]
+        return " ".join(part for part in parts if part).strip()
+    return ""
+
+
 class _Turn(BaseModel):
     """Per-request context threaded through generation (immutable for the turn)."""
 
@@ -150,6 +193,20 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
     sentence batching, text-only vs audio handling, history write-back, token
     usage, out-of-band handling and error termination.
     """
+
+    #: 长期记忆（``speech_to_speech.memory.MemoryProvider``）。由本地链路在建好
+    #: provider 之后挂上来（见 ``s2s_pipeline``）。
+    #:
+    #: 为什么读取放在**这里**而不是像云端那样放在 audio client：请求是从这里发出去的。
+    #: 客户端拿到最终转写时（它是从服务端事件里拿到的），服务端已经知道同一句话，并且
+    #: 3ms 内就把 LLM 请求发出去了；客户端 117ms 后才带着记忆发 ``response.create``，
+    #: 只能撞 ``conversation_already_has_active_response``（实测一次会话 45 次），
+    #: 记忆永远进不了 prompt。所以谁发请求，谁负责取记忆。
+    memory_provider: Any | None = None
+    #: 记忆读取用的 session key（本地只有一个 pipeline）。
+    memory_session_id: str = "local-pipeline"
+    #: 这一次读取最多等多久——它直接加在用户听到回复之前的延迟上。
+    memory_budget_ms: int = MEMORY_TURN_BUDGET_MS_DEFAULT
 
     # ── setup ─────────────────────────────────────────────────────────────────
 
@@ -724,6 +781,47 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
 
     # ── orchestration ─────────────────────────────────────────────────────────
 
+    def _with_memory(self, api_input: Any, turn: _Turn) -> Any:
+        """把这一轮检索到的记忆块挂到请求上（插在最后一条用户消息之前）。
+
+        只在本地链路生效（``memory_provider`` 由 ``s2s_pipeline`` 挂上）；云端模式没有
+        provider，走客户端那条 ``response.create`` 路径。任何失败都只是"这一轮没有记忆"：
+        记忆是加分项，不是回答的前提。
+        """
+        provider = self.memory_provider
+        if provider is None or not getattr(provider, "enabled", False):
+            return api_input
+        text = _latest_user_text(api_input)
+        if not text or is_out_of_band(turn.response):
+            return api_input
+        started = time.monotonic()
+        try:
+            context = provider.prefetch_final(
+                session_id=self.memory_session_id,
+                turn_id=turn.turn_id or turn.response_key,
+                revision=int(turn.turn_revision or 0),
+                text=text,
+                budget_ms=self.memory_budget_ms,
+            )
+            decision = provider.build_injection(context)
+        except Exception as exc:  # noqa: BLE001 - 记忆绝不能打断生成
+            logger.warning("memory lookup failed for turn=%s: %s", turn.turn_id, exc)
+            return api_input
+        elapsed_ms = (time.monotonic() - started) * 1000.0
+        if not decision.inject:
+            # "检索到 0 条"值得看见（多半是抽取没存下东西）；"锁着/关着"是正常状态，
+            # 每轮打一行只会淹掉真正有用的信息。
+            level = logging.INFO if decision.reason == "empty" else logging.DEBUG
+            logger.log(
+                level, "memory: nothing injected for turn=%s (%s, %.0fms)", turn.turn_id, decision.reason, elapsed_ms
+            )
+            return api_input
+        from speech_to_speech.memory.injection import inject_into_messages
+
+        injected = inject_into_messages(list(api_input), decision)
+        logger.info("[memory] injected %d chars into turn=%s in %.0fms", decision.chars, turn.turn_id, elapsed_ms)
+        return injected
+
     def _generate(
         self,
         active_chat: Chat,
@@ -764,6 +862,8 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
         try:
             try:
                 api_input = (serialize_fn or self._serialize)(active_chat)
+                # 记忆必须在请求发出去**之前**取：谁发请求谁取（见 memory_provider 注释）。
+                api_input = self._with_memory(api_input, turn)
                 # Images the model actually sees this turn; only these are stripped on
                 # write-back, so an image a fast client injects mid-generation for the
                 # next turn survives (it is not in this serialized snapshot).

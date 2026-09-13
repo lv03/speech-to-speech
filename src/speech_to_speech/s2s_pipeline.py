@@ -458,6 +458,31 @@ def build_pipeline(
     return ThreadManager(handlers)
 
 
+def _attach_memory_to_pipeline(handlers: Sequence[Any], provider: Any) -> bool:
+    """把记忆 provider 挂到 pipeline 里**发 LLM 请求**的那个 handler 上。
+
+    返回是否挂上了——挂上就说明本地链路是"服务端读记忆"，客户端于是只写不读
+    （``RealtimeAudioClientConfig.memory_reads_server_side``）。
+
+    为什么必须挂在发请求的 handler 上：客户端是从服务端事件里拿到最终转写的，那一刻服务端
+    已经知道同一句话，并且 3ms 内就把 LLM 请求发了出去；客户端 117ms 后才带着记忆发
+    ``response.create``，只能撞 ``conversation_already_has_active_response``。
+    判据是"有没有 ``memory_provider`` 这个属性"——那是 ``BaseOpenAICompatibleHandler`` 的
+    类属性，只有 LLM handler 有。
+    """
+    if provider is None:
+        return False
+    from speech_to_speech.LLM.base_openai_compatible_language_model import memory_turn_budget_ms
+
+    attached = False
+    for handler in handlers:
+        if hasattr(handler, "memory_provider"):
+            handler.memory_provider = provider
+            handler.memory_budget_ms = memory_turn_budget_ms()
+            attached = True
+    return attached
+
+
 def _emit_security_state(locked: bool) -> None:
     """Print the wake-word security gate state as an EVENT line for the parent."""
     event_type = "security.locked" if locked else "security.unlocked"
@@ -566,6 +591,12 @@ def build_local_pipeline(args: ParsedArguments, stop_event: Event) -> ThreadMana
             f"EVENT: {json.dumps({'type': 'memory.health', 'ok': False, 'backend': 'voicemem', 'unlocked': False, 'pendingTurns': 0, 'warning': memory_error})}",
             flush=True,
         )
+    # 记忆读取挂在**发请求的那个 LLM handler** 上，而不是音频客户端上：客户端拿到最终
+    # 转写时（它本来就是从服务端事件里拿的），服务端已经知道同一句话，并且 3ms 内就把
+    # LLM 请求发出去了——客户端 117ms 后才带着记忆发 response.create，只会撞
+    # ``conversation_already_has_active_response``（实测一次会话 45 次），记忆永远到不了
+    # prompt。谁发请求谁取记忆，就没有这个竞态。客户端仍然负责写入（observe / flush）。
+    memory_reads_server_side = _attach_memory_to_pipeline(server_manager.handlers, memory_provider)
     client = RealtimeAudioClient(
         stop_event,
         RealtimeAudioClientConfig(
@@ -581,6 +612,7 @@ def build_local_pipeline(args: ParsedArguments, stop_event: Event) -> ThreadMana
             tool_executor=tool_executor,
             tool_response_create=tool_response_create,
             memory_provider=memory_provider,
+            memory_reads_server_side=memory_reads_server_side,
         ),
     )
     handlers: list[Any] = [*server_manager.handlers, client]

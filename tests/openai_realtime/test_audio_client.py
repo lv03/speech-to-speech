@@ -1543,6 +1543,47 @@ def test_session_update_hands_response_creation_to_the_client_with_memory():
     assert turn_detection["interrupt_response"] is True
 
 
+def test_session_update_keeps_server_side_responses_when_the_server_reads_memory():
+    """本地链路里注入发生在服务端的 LLM handler，响应仍由服务端创建。
+
+    客户端如果也抢 ``response.create``，只会比服务端自己的派发慢（实测 117ms vs 3ms），
+    每轮都撞 ``conversation_already_has_active_response``。
+    """
+    update = build_session_update(
+        RealtimeAudioClientConfig(memory_provider=_FakeMemoryProvider(),
+                                  memory_reads_server_side=True)
+    )
+    turn_detection = update["session"]["audio"]["input"]["turn_detection"]
+    assert "create_response" not in turn_detection
+
+
+async def test_memory_handler_writes_only_when_the_server_reads_memory():
+    class _RecordingProvider(_FakeMemoryProvider):
+        def __init__(self):
+            super().__init__()
+            self.prefetches: list[dict] = []
+
+        def prefetch_partial(self, **kwargs):
+            self.prefetches.append(kwargs)
+            return ""
+
+        def prefetch_final(self, **kwargs):
+            self.prefetches.append(kwargs)
+            return self.context
+
+    provider = _RecordingProvider()
+    conn = RecordingConnection()
+    handler = _MemoryTurnHandler(conn, provider, reads_locally=False)
+
+    await handler.handle_event(_transcription_delta("item_1", "我对什么食物"))
+    await handler.handle_event(_transcription_completed("item_1", "我对什么食物过敏？"))
+
+    assert conn.sent == [], "服务端读记忆时客户端不该再创建响应"
+    assert provider.prefetches == [], "客户端不该重复读一遍"
+    assert provider.observed == [[{"turn_id": "item_1", "turn_revision": 0, "text": "我对什么食物过敏？"}]]
+    await handler.close()
+
+
 async def test_memory_handler_injects_per_response_and_observes_once():
     provider = _FakeMemoryProvider()
     conn = RecordingConnection()

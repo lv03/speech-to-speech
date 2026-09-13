@@ -64,14 +64,25 @@ class MemoryBridge:
         )
         if context:
             self._contexts[item_id] = context
-        if item_id not in self._observed:
-            self._observed.add(item_id)
-            await asyncio.to_thread(
-                self.provider.observe,
-                session_id=self.session_id,
-                turns=[{"turn_id": item_id, "turn_revision": 0, "text": text}],
-            )
+        await self.observe_final(item_id=item_id, text=text)
         return self.provider.build_injection(context)
+
+    async def observe_final(self, *, item_id: str, text: str) -> None:
+        """只走写入：把这一轮排进抽取队列（不读、不建响应）。
+
+        本地链路用这一条：读取归 LLM handler（它才是发请求的那一方），客户端如果也读
+        就是双份开销，而它带着记忆去抢 ``response.create`` 又必然抢不过服务端自己的派发。
+        """
+        if not (self.enabled and item_id and text.strip()):
+            return
+        if item_id in self._observed:
+            return
+        self._observed.add(item_id)
+        await asyncio.to_thread(
+            self.provider.observe,
+            session_id=self.session_id,
+            turns=[{"turn_id": item_id, "turn_revision": 0, "text": text}],
+        )
 
     def take_context(self, item_id: str) -> str:
         """Read and clear the block stored for an item (used by tests and tools)."""
