@@ -129,6 +129,9 @@ export function buildVoiceEnvironment(options: VoiceEnvironmentOptions): NodeJS.
     'S2S_MEMORY_VECTOR_STORE',
     'S2S_MEMORY_MAX_CHARS',
     'S2S_MEMORY_DISABLE_THINKING',
+    // 手法（thinking / reasoning_effort / chat_template_kwargs / off）是排查用的手工
+    // 覆盖：桌面上由 pipeline 自己按端点试出来，不能被 shell 里残留的值接管。
+    'S2S_MEMORY_THINKING_MECHANISM',
     'COST_LOG_PATH',
   ]) {
     delete env[key]

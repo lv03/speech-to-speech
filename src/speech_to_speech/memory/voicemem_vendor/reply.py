@@ -70,12 +70,14 @@ def openai_reply(model: str | None = None, api_key: str | None = None,
             )
         # 回复也要关思考：这里用不了 llm_config 的同步回退包装（协程只有 await 时才
         # 会暴露错误），所以直接带上载荷；端点不认时由调用方的异常处理兜住。
+        # 手法按「端点 + 模型」取——非流式那一路验真后会记住这个端点认哪种，这里跟着走。
+        reply_model = resolve_model(model, "reply")
         stream = await client.chat.completions.create(
-            model=resolve_model(model, "reply"),
+            model=reply_model,
             stream=True,
             messages=[{"role": "system", "content": compose_system(memory_context, system)},
                       {"role": "user", "content": text}],
-            **thinking_kwargs(resolve_base_url(base_url)),
+            **thinking_kwargs(resolve_base_url(base_url), model=reply_model),
         )
         async for chunk in stream:
             delta = chunk.choices[0].delta.content
