@@ -141,22 +141,44 @@ def remove_unspeechable(text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Multilingual sentence segmentation (SaT) with nltk fallback
+# Multilingual sentence segmentation (wtpsplit) with nltk fallback
 #
 # nltk's Punkt tokenizer has no Chinese model, so Chinese LLM output would never
 # be sentence-split (the whole utterance stayed one "sentence"), which broke
-# streaming TTS batching for Chinese dialogue. wtpsplit's SaT (Segment Any Text)
-# is a punctuation-agnostic multilingual sentence segmenter covering 85
-# languages (zh/en included); `sat-3l-sm` is the balanced speed/quality pick.
-# When wtpsplit is not installed, fall back to nltk's English Punkt so the
-# pipeline keeps working for English-only setups.
+# streaming TTS batching for Chinese dialogue. wtpsplit's segmenters are
+# punctuation-agnostic and multilingual (zh/en included), which is what the
+# 3-sentence TTS batching needs. When wtpsplit is not installed, fall back to
+# nltk's English Punkt so the pipeline keeps working for English-only setups.
 # ---------------------------------------------------------------------------
 
-_SAT_MODEL_NAME = "sat-3l-sm"
-_SAT_HUB_REPO = f"segment-any-text/{_SAT_MODEL_NAME}"
-# wtpsplit defaults SaT's tokenizer to this repo; its weights are cached under the
-# same Hugging Face cache root, so we can pin it to the local snapshot too.
-_SAT_TOKENIZER_REPO = "FacebookAI/xlm-roberta-base"
+#: 当前用的句段模型。`wtp-bert-mini` 是字符级小模型（bert-char，仓库里 29.6MB 权重、
+#: 另带 2.4MB mixtures.skops），在 2026-09-13 从 sat-3l-sm 换过来，理由是启动/内存代价：
+#:
+#:                         wtp-bert-mini        sat-3l-sm
+#:   下载                   47MB                 855MB
+#:   常驻内存（实测）        +29MB                +750MB
+#:   加载耗时（实测）        0.24s                1-4s（冷盘 ~12s）
+#:   单次切句               2-50ms               9-148ms
+#:
+#: 代价要知道：① 上游已把这条模型族标记 deprecated（`WtP` 只会打一条 DeprecationWarning，
+#: wtpsplit 的 README 明确推荐 SaT）；② 中文质量略差——实测 7 条真实回复里 WtP 有 2 条在
+#: 中文里从拉丁数字/字母处切断（"…以" | "2017 年那份…"、"秋天吃火锅太合适" | "啦，…"），
+#: 而 sat-3l-sm 有 1 条切在句中。切错会让 TTS 把半句话当成一句来读（语气重置 + 每段都要付
+#: 一次 TTFA）。要换回大模型：改下面两个常量，并把注释里的 tokenizer 常量一起恢复。
+_SAT_MODEL_NAME = "wtp-bert-mini"
+_SAT_HUB_REPO = "benjamin/wtp-bert-mini"
+#: 缓存判定用的必需文件。char 模型只有 pytorch_model.bin（没有 safetensors）。
+_SAT_REQUIRED_FILES = ("config.json", "pytorch_model.bin")
+#: char 模型自带哈希分词（config 里 model_type=bert-char），不需要外部 tokenizer。
+#: 这也让它能离线加载：不需要额外去 Hub 解析一个 tokenizer 仓库。
+_SAT_TOKENIZER_REPO: Optional[str] = None
+
+# 旧配置（sat-3l-sm，855MB/多语/上游仍在维护），保留备查：
+# _SAT_MODEL_NAME = "sat-3l-sm"
+# _SAT_HUB_REPO = "segment-any-text/sat-3l-sm"
+# _SAT_REQUIRED_FILES = ("config.json", "model.safetensors")
+# # wtpsplit 默认给 SaT 用这个 tokenizer 仓库，权重同样缓存在 HF cache 根下。
+# _SAT_TOKENIZER_REPO = "FacebookAI/xlm-roberta-base"
 
 _sat: Any = None
 _sat_failed: Optional[Exception] = None
@@ -165,7 +187,7 @@ _sat_failed: Optional[Exception] = None
 def _cached_snapshot(repo_id: str, required_files: tuple[str, ...]) -> Optional[str]:
     """Return a local Hugging Face cache snapshot containing *required_files*.
 
-    wtpsplit resolves both the SaT model and its tokenizer by repo id, which makes
+    wtpsplit resolves both the model and its tokenizer by repo id, which makes
     ``huggingface_hub`` ask the Hub to resolve the revision on every call. When the
     Hub is slow or unreachable that turns a cached, one-second model load into a
     multi-minute startup stall, so callers pass local directory paths instead.
@@ -194,24 +216,36 @@ def _cached_snapshot(repo_id: str, required_files: tuple[str, ...]) -> Optional[
 
 
 def _get_sat() -> Any:
-    """Lazily load the SaT segmenter once; cache success or failure."""
+    """Lazily load the sentence segmenter once; cache success or failure."""
     global _sat, _sat_failed
     if _sat is not None or _sat_failed is not None:
         return _sat
     try:
-        from wtpsplit import SaT
+        model_source = _cached_snapshot(_SAT_HUB_REPO, _SAT_REQUIRED_FILES) or _SAT_MODEL_NAME
+        if _SAT_TOKENIZER_REPO:
+            # xlm 系（sat-*）：wtpsplit 自己按仓库 id 找 tokenizer，这里同样钉到本地快照。
+            from wtpsplit import SaT
 
-        model_source = _cached_snapshot(_SAT_HUB_REPO, ("config.json", "model.safetensors")) or _SAT_MODEL_NAME
-        tokenizer_source = (
-            _cached_snapshot(_SAT_TOKENIZER_REPO, ("tokenizer.json",)) or _SAT_TOKENIZER_REPO
-        )
-        _sat = SaT(model_source, tokenizer_name_or_path=tokenizer_source)
-        logger.info("Loaded SaT sentence segmenter (%s) from %s", _SAT_MODEL_NAME, model_source)
+            tokenizer_source = _cached_snapshot(_SAT_TOKENIZER_REPO, ("tokenizer.json",)) or _SAT_TOKENIZER_REPO
+            _sat = SaT(model_source, tokenizer_name_or_path=tokenizer_source)
+        else:
+            # char 系（wtp-bert-*）：分词由模型的哈希词表负责，SaT 那条路走不通
+            # （wtpsplit 的 extract() 只在 "xlm" in model_type 时才做 tokenize，否则
+            # tokenizer_output 为 None，切句时会 TypeError）。WtP 上游已标记 deprecated，
+            # 但它是唯一能加载 char 模型的入口；DeprecationWarning 在这里被显式吞掉，
+            # 否则每次启动都会打一条吓人的栈。
+            import warnings
+
+            from wtpsplit import WtP
+
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                _sat = WtP(model_source, ignore_legacy_warning=True)
+        logger.info("Loaded sentence segmenter (%s) from %s", _SAT_MODEL_NAME, model_source)
     except Exception as exc:  # noqa: BLE001 - any failure degrades to nltk
         _sat_failed = exc
         logger.warning(
-            "SaT sentence segmenter unavailable (%s: %s); "
-            "falling back to nltk sent_tokenize (English-only splitting)",
+            "sentence segmenter unavailable (%s: %s); falling back to nltk sent_tokenize (English-only splitting)",
             type(exc).__name__,
             exc,
         )
@@ -220,11 +254,11 @@ def _get_sat() -> Any:
 
 
 def preload_sat() -> None:
-    """Load the SaT segmenter eagerly.
+    """Load the sentence segmenter eagerly.
 
     Called during pipeline construction so the first conversational turn does
-    not pay the multi-second lazy load; the cached loader makes this a no-op
-    on every later call.
+    not pay the model load; the cached loader makes this a no-op on every later
+    call.
     """
     _get_sat()
 
@@ -234,8 +268,8 @@ def sent_tokenize(text: str) -> list[str]:
 
     ASCII-only text goes through nltk's English Punkt (well-punctuated Latin
     scripts, matches upstream behaviour); text containing non-ASCII scripts
-    (zh/ja/ko etc., where Punkt is unreliable) uses SaT when available
-    (punctuation-agnostic, 85 languages), falling back to nltk's Punkt.
+    (zh/ja/ko etc., where Punkt is unreliable) uses the wtpsplit segmenter when
+    installed (punctuation-agnostic, multilingual), falling back to nltk's Punkt.
     """
     if not text:
         return []
@@ -246,14 +280,16 @@ def sent_tokenize(text: str) -> list[str]:
     sat = _get_sat()
     if sat is not None:
         try:
-            # SaT keeps trailing whitespace on each segment (e.g. "Hello. "),
+            # wtpsplit keeps trailing whitespace on each segment (e.g. "Hello. "),
             # while nltk's sent_tokenize strips it. Normalize to match nltk so
             # the whitespace-preserving stream batching in the LLM handlers does
             # not double spaces when re-joining sentences.
             return [sentence.strip() for sentence in sat.split(text) if sentence.strip()]
         except Exception as exc:  # noqa: BLE001
             logger.warning(
-                "SaT split failed (%s: %s); falling back to nltk", type(exc).__name__, exc,
+                "sentence split failed (%s: %s); falling back to nltk",
+                type(exc).__name__,
+                exc,
             )
     from nltk import sent_tokenize as _nltk_sent_tokenize
 

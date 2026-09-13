@@ -289,10 +289,37 @@ def test_cached_snapshot_returns_none_for_unknown_repo(_sat_cache) -> None:
 def test_get_sat_prefers_cached_snapshots_over_hub_names(_sat_cache, monkeypatch) -> None:
     from speech_to_speech.LLM import utils as llm_utils
 
-    model_snapshot = _write_sat_snapshot(
-        _sat_cache, "segment-any-text/sat-3l-sm", ["config.json", "model.safetensors"]
-    )
+    model_snapshot = _write_sat_snapshot(_sat_cache, "benjamin/wtp-bert-mini", ["config.json", "pytorch_model.bin"])
+
+    recorded: dict[str, object] = {}
+
+    class _FakeWtP:
+        def __init__(self, model_name_or_model, **kwargs):
+            recorded["model"] = model_name_or_model
+            recorded["kwargs"] = kwargs
+
+        def split(self, text):
+            return [text]
+
+    monkeypatch.setitem(sys.modules, "wtpsplit", types.SimpleNamespace(WtP=_FakeWtP))
+    monkeypatch.setattr(llm_utils, "_sat", None)
+    monkeypatch.setattr(llm_utils, "_sat_failed", None)
+
+    assert llm_utils._get_sat() is not None
+    # char 模型（wtp-bert-*）不需要外部 tokenizer，deprecated 警告由调用点自己吞掉。
+    assert recorded == {"model": str(model_snapshot), "kwargs": {"ignore_legacy_warning": True}}
+
+
+def test_get_sat_still_drives_sat_for_an_xlm_model(_sat_cache, monkeypatch) -> None:
+    """注释里保留的 sat-3l-sm 配置要能直接切回去：那条路走 SaT + 外部 tokenizer。"""
+    from speech_to_speech.LLM import utils as llm_utils
+
+    model_snapshot = _write_sat_snapshot(_sat_cache, "segment-any-text/sat-3l-sm", ["config.json", "model.safetensors"])
     tokenizer_snapshot = _write_sat_snapshot(_sat_cache, "FacebookAI/xlm-roberta-base", ["tokenizer.json"])
+    monkeypatch.setattr(llm_utils, "_SAT_MODEL_NAME", "sat-3l-sm")
+    monkeypatch.setattr(llm_utils, "_SAT_HUB_REPO", "segment-any-text/sat-3l-sm")
+    monkeypatch.setattr(llm_utils, "_SAT_REQUIRED_FILES", ("config.json", "model.safetensors"))
+    monkeypatch.setattr(llm_utils, "_SAT_TOKENIZER_REPO", "FacebookAI/xlm-roberta-base")
 
     recorded: dict[str, object] = {}
 
@@ -301,14 +328,12 @@ def test_get_sat_prefers_cached_snapshots_over_hub_names(_sat_cache, monkeypatch
             recorded["model"] = model_name_or_model
             recorded["tokenizer"] = tokenizer_name_or_path
 
-        def split(self, text):
-            return [text]
-
     monkeypatch.setitem(sys.modules, "wtpsplit", types.SimpleNamespace(SaT=_FakeSaT))
     monkeypatch.setattr(llm_utils, "_sat", None)
     monkeypatch.setattr(llm_utils, "_sat_failed", None)
 
-    assert llm_utils._get_sat() is not None
+    llm_utils._get_sat()
+
     assert recorded == {"model": str(model_snapshot), "tokenizer": str(tokenizer_snapshot)}
 
 
@@ -317,16 +342,15 @@ def test_get_sat_falls_back_to_hub_names_without_cache(monkeypatch) -> None:
 
     recorded: dict[str, object] = {}
 
-    class _FakeSaT:
-        def __init__(self, model_name_or_model, tokenizer_name_or_path=None):
+    class _FakeWtP:
+        def __init__(self, model_name_or_model, **kwargs):
             recorded["model"] = model_name_or_model
-            recorded["tokenizer"] = tokenizer_name_or_path
 
     monkeypatch.setattr(llm_utils, "_cached_snapshot", lambda *_args, **_kwargs: None)
-    monkeypatch.setitem(sys.modules, "wtpsplit", types.SimpleNamespace(SaT=_FakeSaT))
+    monkeypatch.setitem(sys.modules, "wtpsplit", types.SimpleNamespace(WtP=_FakeWtP))
     monkeypatch.setattr(llm_utils, "_sat", None)
     monkeypatch.setattr(llm_utils, "_sat_failed", None)
 
     llm_utils._get_sat()
 
-    assert recorded == {"model": "sat-3l-sm", "tokenizer": "FacebookAI/xlm-roberta-base"}
+    assert recorded == {"model": "wtp-bert-mini"}
