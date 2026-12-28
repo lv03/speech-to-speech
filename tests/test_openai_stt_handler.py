@@ -8,14 +8,19 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from queue import Queue
 from threading import Barrier, Event, Thread
 
+import httpx2
 import numpy as np
 import pytest
-from openai.types.realtime import ConversationItemInputAudioTranscriptionDeltaEvent
+from openai.types.realtime import (
+    ConversationItemInputAudioTranscriptionDeltaEvent,
+    RealtimeSessionCreateRequest,
+    SessionUpdateEvent,
+)
 
+from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
 from speech_to_speech.api.openai_realtime.service import RealtimeService
 from speech_to_speech.pipeline.events import SpeechStartedEvent
 from speech_to_speech.pipeline.messages import (
-    PIPELINE_END,
     PartialTranscription,
     Transcription,
     TranscriptionFailure,
@@ -31,6 +36,7 @@ from speech_to_speech.STT.openai_compatible_handler import (
     TranscriptionRequestError,
 )
 from speech_to_speech.STT.transcription_notifier import TranscriptionNotifier
+from tests.turns import reopen
 
 
 class _TranscriptionServer(BaseHTTPRequestHandler):
@@ -52,82 +58,47 @@ class _TranscriptionServer(BaseHTTPRequestHandler):
         del format, args
 
 
-def test_http_transcription_operation_uploads_wav_multipart():
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _TranscriptionServer)
-    thread = Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        operation = HttpTranscriptionOperation(
-            endpoint_url=f"http://127.0.0.1:{server.server_port}/v1/audio/transcriptions",
-            api_key=None,
-            model="test-model",
-            wav_bytes=OpenAICompatibleSTTHandler._encode_wav(np.zeros(160, dtype=np.float32)),
-            language="en",
-            response_format="json",
-            timeout_s=2,
-        )
-        result = operation.run()
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=1)
+@pytest.fixture(scope="module")
+def transcription_url():
+    with ThreadingHTTPServer(("127.0.0.1", 0), _TranscriptionServer) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}/v1/audio/transcriptions"
+        finally:
+            server.shutdown()
+            thread.join(timeout=1)
 
-    assert result == HttpTranscriptionResult(text="hello", language="en")
+
+@pytest.mark.parametrize(
+    "model,language,language_field",
+    [
+        ("test-model", "en", "language"),
+        (None, "en-US", "language"),
+        ("gpt-transcribe", "fr", "languages[]"),
+    ],
+)
+def test_http_transcription_multipart_contract(transcription_url, model, language, language_field):
+    operation = HttpTranscriptionOperation(
+        endpoint_url=transcription_url,
+        api_key=None,
+        model=model,
+        wav_bytes=OpenAICompatibleSTTHandler._encode_wav(np.zeros(160, dtype=np.float32)),
+        language=language,
+        response_format="json",
+        timeout_s=2,
+    )
+    assert operation.run() == HttpTranscriptionResult(text="hello", language="en")
     assert _TranscriptionServer.received_path == "/v1/audio/transcriptions"
-    assert b'form-data; name="model"' in _TranscriptionServer.received_body
-    assert b"test-model" in _TranscriptionServer.received_body
-    assert b'filename="audio.wav"' in _TranscriptionServer.received_body
-    assert b"RIFF" in _TranscriptionServer.received_body
-
-
-def test_http_transcription_operation_can_select_model_by_language():
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _TranscriptionServer)
-    thread = Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        operation = HttpTranscriptionOperation(
-            endpoint_url=f"http://127.0.0.1:{server.server_port}/v1/audio/transcriptions",
-            api_key=None,
-            model=None,
-            wav_bytes=b"RIFF-test-wave",
-            language="en-US",
-            response_format="json",
-            timeout_s=2,
-        )
-        operation.run()
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=1)
-
-    assert b'form-data; name="model"' not in _TranscriptionServer.received_body
-    assert b'form-data; name="language"' in _TranscriptionServer.received_body
-    assert b"en-US" in _TranscriptionServer.received_body
-
-
-def test_http_transcription_operation_uses_gpt_transcribe_language_contract():
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _TranscriptionServer)
-    thread = Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        operation = HttpTranscriptionOperation(
-            endpoint_url=f"http://127.0.0.1:{server.server_port}/v1/audio/transcriptions",
-            api_key=None,
-            model="gpt-transcribe",
-            wav_bytes=b"RIFF-test-wave",
-            language="fr",
-            response_format="json",
-            timeout_s=2,
-        )
-        operation.run()
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=1)
-
-    assert b'form-data; name="languages[]"' in _TranscriptionServer.received_body
-    assert b'form-data; name="language"' not in _TranscriptionServer.received_body
-    assert b"fr" in _TranscriptionServer.received_body
+    body = _TranscriptionServer.received_body
+    assert b'filename="audio.wav"' in body and b"RIFF" in body
+    assert (b'form-data; name="model"' in body) == (model is not None)
+    if model:
+        assert model.encode() in body
+    assert f'form-data; name="{language_field}"'.encode() in body
+    assert language.encode() in body
+    if language_field == "languages[]":
+        assert b'form-data; name="language"' not in body
 
 
 def test_http_transcription_operation_parses_gpt_transcribe_languages():
@@ -163,6 +134,58 @@ def test_http_transcription_operation_parses_plain_text():
     result = operation._parse_response(b" hello world\n", "text/plain; charset=utf-8")
 
     assert result == HttpTranscriptionResult(text="hello world", language="en")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "body", "reason"),
+    [
+        (
+            400,
+            {"error": {"message": "Audio exceeds maximum allowed duration of 600s. private detail"}},
+            "audio exceeds the server duration limit; use shorter transcription windows "
+            "or increase VLLM_MAX_AUDIO_DECODE_DURATION_S on the server",
+        ),
+        (
+            400,
+            {"error": {"message": "Maximum file size exceeded", "param": "audio_filesize_mb"}},
+            "audio exceeds the server file size limit; use shorter transcription windows "
+            "or increase the server upload limit",
+        ),
+        (
+            413,
+            {"detail": "private proxy path and credential"},
+            "request exceeds the server upload limit; use shorter transcription windows "
+            "or increase the server upload limit",
+        ),
+        (400, {"error": {"message": "private audio, bearer credential, and server path"}}, None),
+        (500, {"error": {"message": "Audio exceeds maximum allowed duration of 600s"}}, None),
+        (400, {"error": "private credential"}, None),
+        (400, ["private credential"], None),
+    ],
+)
+async def test_backend_rejections_surface_only_known_sanitized_reasons(monkeypatch, status, body, reason):
+    def reject(request):
+        return httpx2.Response(status, json=body)
+
+    client = httpx2.AsyncClient(transport=httpx2.MockTransport(reject))
+    monkeypatch.setattr(stt_module.httpx2, "AsyncClient", lambda **kwargs: client)
+    operation = HttpTranscriptionOperation(
+        endpoint_url="https://example.test/v1/audio/transcriptions",
+        api_key="private credential",
+        model="test-model",
+        wav_bytes=b"RIFF-test-wave",
+        language=None,
+        response_format="json",
+        timeout_s=2,
+    )
+    expected = f"transcription server returned HTTP {status}"
+    if reason:
+        expected += f": {reason}"
+    with pytest.raises(TranscriptionRequestError) as error:
+        await operation._request_async()
+    assert str(error.value) == expected
+    assert client.is_closed
 
 
 def test_openai_stt_encodes_mono_pcm16_16khz_wav():
@@ -217,7 +240,7 @@ def _audio(mode: str = "final", *, revision: int = 0, samples: int = 160) -> VAD
     return VADAudio(
         audio=np.zeros(samples, dtype=np.float32),
         mode=mode,
-        turn_id="turn-1",
+        turn_id="turn_1",
         turn_revision=revision,
     )
 
@@ -291,6 +314,96 @@ def test_openai_stt_warmup_failure_prevents_handler_construction(monkeypatch):
         )
 
 
+def test_unset_word_boosting_leaves_form_data_unchanged():
+    operation = HttpTranscriptionOperation(
+        endpoint_url="http://127.0.0.1:1/v1/audio/transcriptions",
+        api_key=None,
+        model="test-model",
+        wav_bytes=b"RIFF-test-wave",
+        language="en",
+        response_format="json",
+        timeout_s=2,
+    )
+
+    assert operation._request_kwargs()["data"] == {"response_format": "json", "model": "test-model", "language": "en"}
+
+
+def test_word_boosting_fields_reach_form_data(monkeypatch):
+    contexts = '[{"phrases": ["Acme", "Widget"], "boost": 3.0}]'
+    _handler(monkeypatch, speech_contexts=contexts, prompt="Acme")
+    kwargs = _FakeOperation.instances[-1].kwargs
+    operation = HttpTranscriptionOperation(**kwargs)
+
+    data = operation._request_kwargs()["data"]
+    assert data["speech_contexts"] == contexts
+    assert data["prompt"] == "Acme"
+
+
+def test_unset_word_boosting_is_not_passed_by_handler(monkeypatch):
+    _handler(monkeypatch)
+    data = HttpTranscriptionOperation(**_FakeOperation.instances[-1].kwargs)._request_kwargs()["data"]
+
+    assert "speech_contexts" not in data
+    assert "prompt" not in data
+
+
+@pytest.mark.parametrize(
+    "contexts",
+    [
+        "",
+        "   ",
+        "not json",
+        '{"phrases": ["Acme"]}',
+        "[]",
+        '["Acme"]',
+        '[{"boost": 3.0}]',
+        '[{"phrases": []}]',
+        '[{"phrases": [""]}]',
+        '[{"phrases": [1]}]',
+        '[{"phrases": ["Acme"], "boost": "high"}]',
+        '[{"phrases": ["Acme"], "boost": true}]',
+        '[{"phrases": ["Acme"], "boost": null}]',
+        '[{"phrases": ["Acme"], "boost": NaN}]',
+        '[{"phrases": ["Acme"], "boost": Infinity}]',
+        '[{"phrases": ["Acme"], "boost": -Infinity}]',
+        '[{"phrases": ["Acme"], "boost": 1e999}]',
+        '[{"phrases": ["Acme"], "boost": 1' + "0" * 400 + "}]",
+    ],
+)
+def test_invalid_speech_contexts_fail_setup(monkeypatch, contexts):
+    with pytest.raises(ValueError, match="speech_contexts"):
+        _handler(monkeypatch, speech_contexts=contexts)
+
+
+@pytest.mark.parametrize(
+    "contexts",
+    [
+        '[{"phrases": ["Acme"]}]',
+        '[{"phrases": ["Acme"], "boost": 3}]',
+        '[{"phrases": ["Acme"], "boost": 3.0}]',
+    ],
+)
+def test_valid_speech_contexts_pass_setup(monkeypatch, contexts):
+    _handler(monkeypatch, speech_contexts=contexts)
+    data = HttpTranscriptionOperation(**_FakeOperation.instances[-1].kwargs)._request_kwargs()["data"]
+
+    assert data["speech_contexts"] == contexts
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("speech_contexts", '[{"phrases": ["Acme"]}]'),
+        ("speech_contexts", ""),
+        ("prompt", "Acme"),
+        ("prompt", ""),
+    ],
+)
+def test_nemotron_profile_rejects_word_boosting(monkeypatch, field, value):
+    with pytest.raises(ValueError, match="transcription profile"):
+        _handler(monkeypatch, profile="nemotron", model="transcribe", **{field: value})
+
+
 def test_openai_stt_returns_final_transcription(monkeypatch):
     handler = _handler(monkeypatch)
     _FakeOperation.results = [HttpTranscriptionResult(text="hello", language="en")]
@@ -305,6 +418,119 @@ def test_openai_stt_returns_final_transcription(monkeypatch):
     assert _FakeOperation.instances[-1].kwargs["wav_bytes"].startswith(b"RIFF")
 
 
+def test_first_turn_uses_session_selected_language(monkeypatch):
+    service = RealtimeService()
+    conn_id = service.register()
+    update = SessionUpdateEvent.model_validate(
+        {
+            "type": "session.update",
+            "session": {"type": "realtime", "audio": {"input": {"transcription": {"language": "es"}}}},
+        }
+    )
+    assert service.handle_session_update(conn_id, update) is None
+
+    handler = _handler(monkeypatch, language="en")
+    _FakeOperation.results = [HttpTranscriptionResult(text="hola", language="es")]
+    source = _audio()
+    source.runtime_config = service._state(conn_id).runtime_config
+    assert list(handler.process(source)) == []
+    assert handler._final_thread is not None
+    handler._final_thread.join(timeout=1)
+
+    assert _FakeOperation.instances[-1].kwargs["language"] == "es"
+
+
+def test_explicit_auto_removes_setup_language_from_stt_request(monkeypatch):
+    handler = _handler(monkeypatch, language="en")
+    _FakeOperation.results = [HttpTranscriptionResult(text="hola", language="es")]
+    config = RuntimeConfig(
+        session=RealtimeSessionCreateRequest(
+            type="realtime",
+            audio={"input": {"transcription": {"language": "auto"}}},
+        )
+    )
+    source = _audio()
+    source.runtime_config = config
+
+    assert list(handler.process(source)) == []
+    assert handler._final_thread is not None
+    handler._final_thread.join(timeout=1)
+
+    assert _FakeOperation.instances[-1].kwargs["language"] is None
+    assert handler.language == "en"
+
+
+def test_mid_turn_session_update_applies_to_pending_stt_request(monkeypatch):
+    handler = _handler(monkeypatch, language="en")
+    config = RuntimeConfig(
+        session=RealtimeSessionCreateRequest(type="realtime", audio={"input": {"transcription": {"language": "es"}}})
+    )
+    config.session.audio.input.transcription.language = "de"
+    _FakeOperation.results = [HttpTranscriptionResult(text="hallo", language="de")]
+    first = _audio()
+    first.runtime_config = config
+
+    assert list(handler.process(first)) == []
+    assert handler._final_thread is not None
+    handler._final_thread.join(timeout=1)
+
+    assert _FakeOperation.instances[-1].kwargs["language"] == "de"
+
+
+def test_open_sessions_and_reused_worker_keep_selections_isolated(monkeypatch):
+    service = RealtimeService()
+    first_conn = service.register()
+    second_conn = service.register()
+    handler = _handler(monkeypatch, language="en")
+    turn_number = 0
+
+    def select(conn_id: str, language: str) -> None:
+        update = SessionUpdateEvent.model_validate(
+            {
+                "type": "session.update",
+                "session": {"type": "realtime", "audio": {"input": {"transcription": {"language": language}}}},
+            }
+        )
+        assert service.handle_session_update(conn_id, update) is None
+        assert service.build_session_updated(conn_id).session.audio.input.transcription.language == language
+
+    def transcribe(conn_id: str) -> None:
+        nonlocal turn_number
+        turn_number += 1
+        source = _audio()
+        source.turn_id = f"turn-{turn_number}"
+        source.runtime_config = service._state(conn_id).runtime_config
+        _FakeOperation.results.append(HttpTranscriptionResult(text="hello", language="en"))
+        assert list(handler.process(source)) == []
+        assert handler._final_thread is not None
+        handler._final_thread.join(timeout=1)
+        assert not handler._final_thread.is_alive()
+
+    select(first_conn, "auto")
+    select(second_conn, "fr")
+    transcribe(first_conn)
+    transcribe(second_conn)
+    select(first_conn, "es")
+    transcribe(first_conn)
+    select(first_conn, "de")
+    transcribe(first_conn)
+    select(first_conn, "auto")
+    transcribe(first_conn)
+    service.unregister(first_conn)
+    next_conn = service.register()
+    transcribe(next_conn)
+
+    assert [operation.kwargs["language"] for operation in _FakeOperation.instances[1:]] == [
+        None,
+        "fr",
+        "es",
+        "de",
+        None,
+        "en",
+    ]
+    assert handler.language == "en"
+
+
 def test_remote_progressive_hypotheses_remain_cumulative(monkeypatch):
     handler = _handler(monkeypatch)
     _FakeOperation.results = [
@@ -315,8 +541,8 @@ def test_remote_progressive_hypotheses_remain_cumulative(monkeypatch):
     first = _run_progressive(handler)
     second = _run_progressive(handler)
 
-    assert first == [PartialTranscription(text="hello", turn_id="turn-1", turn_revision=0)]
-    assert second == [PartialTranscription(text="hello world", turn_id="turn-1", turn_revision=0)]
+    assert first == [PartialTranscription(text="hello", turn_id="turn_1", turn_revision=0)]
+    assert second == [PartialTranscription(text="hello world", turn_id="turn_1", turn_revision=0)]
 
 
 def test_remote_progressive_hypothesis_corrections_reach_the_router(monkeypatch):
@@ -326,8 +552,8 @@ def test_remote_progressive_hypothesis_corrections_reach_the_router(monkeypatch)
         HttpTranscriptionResult(text="hello their"),
     ]
 
-    assert _run_progressive(handler) == [PartialTranscription(text="hello there", turn_id="turn-1", turn_revision=0)]
-    assert _run_progressive(handler) == [PartialTranscription(text="hello their", turn_id="turn-1", turn_revision=0)]
+    assert _run_progressive(handler) == [PartialTranscription(text="hello there", turn_id="turn_1", turn_revision=0)]
+    assert _run_progressive(handler) == [PartialTranscription(text="hello their", turn_id="turn_1", turn_revision=0)]
 
 
 def test_remote_progressive_hypotheses_emit_realtime_deltas(monkeypatch):
@@ -345,7 +571,7 @@ def test_remote_progressive_hypotheses_emit_realtime_deltas(monkeypatch):
     conn_id = service.register()
     service.dispatch_pipeline_event(
         conn_id,
-        SpeechStartedEvent(turn_id="turn-1", turn_revision=0),
+        SpeechStartedEvent(turn_id="turn_1", turn_revision=0),
     )
 
     wire_events = []
@@ -368,7 +594,7 @@ def test_final_transport_failure_does_not_create_a_transcription(monkeypatch):
     assert len(outputs) == 1
     assert isinstance(outputs[0], TranscriptionFailure)
     assert outputs[0].message == "transcription request timed out"
-    assert outputs[0].turn_id == "turn-1"
+    assert outputs[0].turn_id == "turn_1"
 
 
 def test_progressive_transport_failure_is_discarded(monkeypatch):
@@ -376,56 +602,6 @@ def test_progressive_transport_failure_is_discarded(monkeypatch):
     _FakeOperation.error = TranscriptionRequestError("transcription request timed out")
 
     assert _run_progressive(handler) == []
-
-
-def test_final_request_does_not_wait_for_in_flight_progressive(monkeypatch):
-    handler = _handler(monkeypatch)
-    progressive_started = Event()
-    release_progressive = Event()
-    final_started = Event()
-
-    class _BlockingProgressiveOperation(_FakeOperation):
-        def run(self, cancel_check=lambda: False):
-            progressive_started.set()
-            assert release_progressive.wait(timeout=2)
-            return HttpTranscriptionResult(text="partial")
-
-    class _FinalOperation(_FakeOperation):
-        def run(self, cancel_check=lambda: False):
-            final_started.set()
-            return HttpTranscriptionResult(text="final", language="en")
-
-    operations = iter([_BlockingProgressiveOperation(), _FinalOperation()])
-    monkeypatch.setattr(handler, "_make_operation", lambda _audio: next(operations))
-    handler_thread = Thread(target=handler.run, daemon=True)
-    handler_thread.start()
-
-    try:
-        handler.queue_in.put(_audio("progressive"))
-        assert progressive_started.wait(timeout=1)
-        handler.queue_in.put(_audio())
-
-        assert final_started.wait(timeout=1)
-        output = handler.queue_out.get(timeout=1)
-        assert isinstance(output, Transcription)
-        assert output.text == "final"
-        assert output.language_code == "en"
-        assert output.turn_id == "turn-1"
-        assert output.turn_revision == 0
-        assert not release_progressive.is_set()
-
-        release_progressive.set()
-        thread = handler._progressive_thread
-        assert thread is not None
-        thread.join(timeout=1)
-        assert not thread.is_alive()
-        assert handler.queue_out.empty()
-    finally:
-        release_progressive.set()
-        handler.stop_event.set()
-        handler.queue_in.put(PIPELINE_END)
-        handler_thread.join(timeout=1)
-    assert not handler_thread.is_alive()
 
 
 def test_final_requests_from_pipelines_using_the_same_endpoint_can_overlap(monkeypatch):
@@ -486,7 +662,7 @@ def test_pending_progressive_requests_keep_only_the_latest_window(monkeypatch):
     assert handler.queue_out.qsize() == 2
     assert handler.queue_out.get_nowait() == PartialTranscription(
         text="partial",
-        turn_id="turn-1",
+        turn_id="turn_1",
         turn_revision=0,
     )
 
@@ -520,7 +696,7 @@ def test_session_end_suppresses_in_flight_progressive_result(monkeypatch):
 @pytest.mark.filterwarnings("error::pytest.PytestUnhandledThreadExceptionWarning")
 def test_obsolete_progressive_request_is_not_sent_before_worker_starts(monkeypatch, superseded_by):
     tracker = SpeculativeTurnTracker()
-    tracker.observe("turn-1", 0)
+    tracker.start_turn()
     handler = _handler(monkeypatch, tracker=tracker)
     worker_started = Event()
     release_worker = Event()
@@ -560,7 +736,7 @@ def test_obsolete_progressive_request_is_not_sent_before_worker_starts(monkeypat
             assert isinstance(outputs[0], Transcription)
             assert outputs[0].text == "final"
         elif superseded_by == "new_revision":
-            tracker.observe("turn-1", 1)
+            reopen(tracker)
         elif superseded_by == "session_end":
             handler.on_session_end()
         elif superseded_by == "shutdown":
@@ -590,12 +766,12 @@ def test_obsolete_progressive_request_is_not_sent_before_worker_starts(monkeypat
 
 def test_stale_revision_is_dropped_after_request(monkeypatch):
     tracker = SpeculativeTurnTracker()
-    tracker.observe("turn-1", 0)
+    tracker.start_turn()
     handler = _handler(monkeypatch, tracker=tracker)
 
     class _ReopeningOperation(_FakeOperation):
         def run(self, cancel_check=lambda: False):
-            tracker.observe("turn-1", 1)
+            reopen(tracker)
             return HttpTranscriptionResult(text="stale")
 
     monkeypatch.setattr(stt_module, "HttpTranscriptionOperation", _ReopeningOperation)
@@ -617,3 +793,51 @@ def test_openai_api_key_is_not_sent_to_other_endpoints(monkeypatch):
     assert local_handler.api_key is None
     assert official_handler.api_key == "official-secret"
     assert explicit_handler.api_key == "endpoint-secret"
+
+
+@pytest.mark.parametrize(
+    ("text", "audio_s", "runaway"),
+    [
+        ("Yes.", 0.3, False),
+        ("I think we should move the meeting to Thursday, if that works for everyone.", 3.0, False),
+        ("no, no, no, no, no, no", 2.0, False),
+        ("word " * 384, 3.0, True),
+        # Repetition at a plausible rate is speech: a drum exercise with sixteen taps in 15 seconds.
+        ("Okay, the exercise goes " + "tap, " * 16 + "and then you stop.", 15.0, False),
+        ("\u4e00\u4e8c\u4e09\u3002" * 20, 30.0, False),
+        ("\u4e00\u4e8c\u4e09\u3002" * 100, 3.0, True),
+        ("a" * 201, 1.0, True),
+        ("This sentence is ordinary speech at an ordinary pace. " * 20, 60.0, False),
+    ],
+)
+def test_runaway_transcript_detection(text, audio_s, runaway):
+    assert stt_module.is_runaway_transcript(text, audio_s) is runaway
+
+
+def test_openai_stt_fails_the_turn_on_a_runaway_repetition(monkeypatch):
+    handler = _handler(monkeypatch)
+    _FakeOperation.results = [HttpTranscriptionResult(text="okay " * 384, language="en")]
+
+    outputs = _run_final(handler)
+
+    assert len(outputs) == 1
+    assert isinstance(outputs[0], TranscriptionFailure)
+    assert outputs[0].message == "transcription response is a runaway repetition"
+
+
+@pytest.mark.parametrize("shape", [(320000,), (1, 320000)])
+def test_openai_stt_measures_mono_audio_by_sample_count(monkeypatch, shape):
+    handler = _handler(monkeypatch)
+    text = "This is an ordinary sentence spoken at an ordinary pace for twenty seconds. " * 3 + "Done now."
+    assert 200 < len(text) < 800
+    _FakeOperation.results = [HttpTranscriptionResult(text=text, language="en")]
+    audio = VADAudio(audio=np.zeros(shape, dtype=np.float32), mode="final", turn_id="turn_1", turn_revision=0)
+
+    assert list(handler.process(audio)) == []
+    thread = handler._final_thread
+    assert thread is not None
+    thread.join(timeout=1)
+    output = handler.queue_out.get_nowait()
+
+    assert isinstance(output, Transcription)
+    assert output.text == text

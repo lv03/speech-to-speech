@@ -97,7 +97,11 @@ def crop_last_speech_burst(
     """
     target_samples = int(target_s * SAMPLE_RATE)
     if len(audio) < int(0.3 * SAMPLE_RATE):
-        audio = np.concatenate([np.zeros(target_samples - len(audio), dtype=np.float32), audio]) if len(audio) < target_samples else audio
+        audio = (
+            np.concatenate([np.zeros(target_samples - len(audio), dtype=np.float32), audio])
+            if len(audio) < target_samples
+            else audio
+        )
         return audio[-target_samples:]
 
     frame_len = int(0.02 * SAMPLE_RATE)

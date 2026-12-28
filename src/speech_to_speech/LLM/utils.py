@@ -2,11 +2,16 @@ import base64
 import io
 import logging
 import re
+import unicodedata
 from collections.abc import Callable
+from datetime import datetime, tzinfo
 from typing import Any, Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests  # type: ignore[import-untyped]
 from PIL import Image
+
+from speech_to_speech.language_codes import LANGUAGE_NAMES as WHISPER_LANGUAGE_TO_LLM_LANGUAGE
 
 logger = logging.getLogger(__name__)
 
@@ -20,7 +25,7 @@ SMART_PUNCT_TRANSLATION = str.maketrans(
 )
 
 SPEECHABLE_PATTERN = re.compile(
-    r"[^\w\s.,!?;:'\"\-()\/\\@#%&*+=$€£¥₹₽¢\[\]{}<>~`^|…—–，。！？；：、\n\r\t]",
+    r"[^\w\s.,!?;:'\"\-()\/\\@#%&*+=$€£¥₹₽¢\[\]{}<>~`^|…—–，。！？；：、｡؟،؛۔٪٫٬«»।॥\n\r\t]",
     flags=re.UNICODE,
 )
 
@@ -41,9 +46,11 @@ MARKDOWN_FENCE_LINE_PATTERN = re.compile(
 
 # Emphasis is removed only when the same delimiter run opens and closes it at
 # conservative word boundaries. Intraword stars are preserved as operators.
+# The body closes lazily so adjacent single-character spans ("*A* or *B*") match
+# independently instead of merging into one span across the gap between them.
 MARKDOWN_BOUNDARY_EMPHASIS_PATTERN = re.compile(
     r"(?<![\w*_])(?P<delimiter>\*{1,3}|_{1,2})(?![*_])"
-    r"(?P<body>\S(?:[^\n]*?\S)?)(?P=delimiter)(?![\w*_])"
+    r"(?P<body>\S(?:[^\n]*?\S)??)(?P=delimiter)(?![\w*_])"
 )
 
 
@@ -99,6 +106,32 @@ def _has_unclosed_markdown_fence(text: str) -> bool:
     return opening_ticks is not None
 
 
+# NLTK's Punkt tokenizer only ends a sentence at ASCII ". ? !", so CJK, Arabic,
+# Urdu and Devanagari replies would otherwise stay one sentence until the stream
+# ends. Split again after those terminators, keeping closing quotes and brackets
+# with the sentence they close.
+_NON_LATIN_SENTENCE_END_PATTERN = re.compile(r"[。！？｡؟۔।॥]+[」』）”’\"')»]*")
+
+
+def _split_after_non_latin_terminators(sentence: str) -> list[str]:
+    # Complete Markdown code and emphasis are already masked. A delimiter left
+    # here may open a span that is still streaming, so leave the sentence whole,
+    # as Punkt alone would, rather than send half a span to TTS.
+    if "`" in sentence or "*" in sentence:
+        return [sentence]
+    parts: list[str] = []
+    start = 0
+    for match in _NON_LATIN_SENTENCE_END_PATTERN.finditer(sentence):
+        parts.append(sentence[start : match.end()].strip())
+        start = match.end()
+    if not parts:
+        return [sentence]
+    remainder = sentence[start:].strip()
+    if remainder:
+        parts.append(remainder)
+    return parts
+
+
 def sent_tokenize_preserving_markdown_code(
     text: str,
     tokenizer: Callable[[str], list[str]],
@@ -109,50 +142,15 @@ def sent_tokenize_preserving_markdown_code(
     protected_text, protected_code = _protect_markdown_code(text, keep_delimiters=True)
     protected_text, protected_emphasis = _protect_matched_emphasis(protected_text)
     return [
-        _restore_markdown_code(_restore_matched_emphasis(sentence, protected_emphasis), protected_code)
+        _restore_markdown_code(_restore_matched_emphasis(part, protected_emphasis), protected_code)
         for sentence in tokenizer(protected_text)
+        for part in _split_after_non_latin_terminators(sentence)
     ]
 
 
-def remove_markdown(text: str) -> str:
-    """Strip common Markdown delimiters while preserving the enclosed text.
-
-    Must run on complete text, not per-token deltas: a delimiter run can arrive
-    split across two streaming chunks.
-    """
-    text, protected_code = _protect_markdown_code(text, keep_delimiters=False)
-    text = MARKDOWN_HEADING_PATTERN.sub("", text)
-    text = MARKDOWN_BULLET_PATTERN.sub("", text)
-    text = MARKDOWN_BOUNDARY_EMPHASIS_PATTERN.sub(r"\g<body>", text)
-    return _restore_markdown_code(text, protected_code)
-
-
-def remove_unspeechable(text: str) -> str:
-    """Keep only speechable characters: letters, digits, punctuation, whitespace.
-    support unicode characters (english, arabic, chinese, japanese, korean, etc.)
-
-    Safe to call per streaming delta. Markdown stripping is intentionally not
-    included here -- unlike character filtering, it needs complete text (see
-    remove_markdown), so callers apply it separately once a full sentence exists.
-    """
-    text = text.translate(SMART_PUNCT_TRANSLATION)
-    return SPEECHABLE_PATTERN.sub("", text)
-
-
-# ---------------------------------------------------------------------------
-# Multilingual sentence segmentation (SaT) with nltk fallback
-#
-# nltk's Punkt tokenizer has no Chinese model, so Chinese LLM output would never
-# be sentence-split (the whole utterance stayed one "sentence"), which broke
-# streaming TTS batching for Chinese dialogue. wtpsplit's SaT (Segment Any Text)
-# is a punctuation-agnostic multilingual sentence segmenter covering 85
-# languages (zh/en included); `sat-3l-sm` is the balanced speed/quality pick.
-# When wtpsplit is not installed, fall back to nltk's English Punkt so the
-# pipeline keeps working for English-only setups.
-# ---------------------------------------------------------------------------
-
+# Multilingual sentence segmentation (SaT) with an nltk fallback. Punkt has
+# no Chinese model, so the fork uses SaT for text containing non-ASCII scripts.
 _SAT_MODEL_NAME = "sat-3l-sm"
-
 _sat: Any = None
 _sat_failed: Optional[Exception] = None
 
@@ -170,8 +168,7 @@ def _get_sat() -> Any:
     except Exception as exc:  # noqa: BLE001 - any failure degrades to nltk
         _sat_failed = exc
         logger.warning(
-            "SaT sentence segmenter unavailable (%s: %s); "
-            "falling back to nltk sent_tokenize (English-only splitting)",
+            "SaT sentence segmenter unavailable (%s: %s); falling back to nltk sent_tokenize (English-only splitting)",
             type(exc).__name__,
             exc,
         )
@@ -180,23 +177,12 @@ def _get_sat() -> Any:
 
 
 def preload_sat() -> None:
-    """Load the SaT segmenter eagerly.
-
-    Called during pipeline construction so the first conversational turn does
-    not pay the multi-second lazy load; the cached loader makes this a no-op
-    on every later call.
-    """
+    """Load SaT eagerly so the first conversational turn avoids cold start."""
     _get_sat()
 
 
 def sent_tokenize(text: str) -> list[str]:
-    """Segment *text* into sentences, multilingual.
-
-    ASCII-only text goes through nltk's English Punkt (well-punctuated Latin
-    scripts, matches upstream behaviour); text containing non-ASCII scripts
-    (zh/ja/ko etc., where Punkt is unreliable) uses SaT when available
-    (punctuation-agnostic, 85 languages), falling back to nltk's Punkt.
-    """
+    """Segment Latin text with Punkt and other scripts with SaT when available."""
     if not text:
         return []
     if text.isascii():
@@ -206,135 +192,72 @@ def sent_tokenize(text: str) -> list[str]:
     sat = _get_sat()
     if sat is not None:
         try:
-            # SaT keeps trailing whitespace on each segment (e.g. "Hello. "),
-            # while nltk's sent_tokenize strips it. Normalize to match nltk so
-            # the whitespace-preserving stream batching in the LLM handlers does
-            # not double spaces when re-joining sentences.
             return [sentence.strip() for sentence in sat.split(text) if sentence.strip()]
         except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "SaT split failed (%s: %s); falling back to nltk", type(exc).__name__, exc,
-            )
+            logger.warning("SaT split failed (%s: %s); falling back to nltk", type(exc).__name__, exc)
     from nltk import sent_tokenize as _nltk_sent_tokenize
 
     return _nltk_sent_tokenize(text)
 
 
-# Maps an STT language code to the language name used in the "Please reply ... in {name}"
-# prompt. Every language any bundled STT backend can report needs an entry here, otherwise
-# `--enable_lang_prompt` silently emits no instruction for it. The names are lowercase
-# because they are interpolated mid-sentence.
-#
-# `tests/test_llm_utils.py` asserts this covers the SUPPORTED_LANGUAGES of every bundled STT
-# handler, so adding a language to a handler without adding it here fails CI.
-WHISPER_LANGUAGE_TO_LLM_LANGUAGE = {
-    "en": "english",
-    "fr": "french",
-    "es": "spanish",
-    "zh": "chinese",
-    "ja": "japanese",
-    "ko": "korean",
-    "hi": "hindi",
-    "de": "german",
-    "pt": "portuguese",
-    "pl": "polish",
-    "it": "italian",
-    "nl": "dutch",
-    # The remaining languages Parakeet TDT v3 (the default STT) detects and reports.
-    "ru": "russian",
-    "uk": "ukrainian",
-    "cs": "czech",
-    "sk": "slovak",
-    "hu": "hungarian",
-    "ro": "romanian",
-    "bg": "bulgarian",
-    "hr": "croatian",
-    "sl": "slovenian",
-    "sr": "serbian",
-    "da": "danish",
-    "no": "norwegian",
-    "sv": "swedish",
-    "fi": "finnish",
-    "et": "estonian",
-    "lv": "latvian",
-    "lt": "lithuanian",
-    # The rest of Whisper's language set, which the Whisper-family backends (including
-    # faster-whisper) can detect and report. Without a name here the prompt is silently
-    # skipped for that language, so coverage has to match what the backends can emit.
-    "tr": "turkish",
-    "ca": "catalan",
-    "ar": "arabic",
-    "id": "indonesian",
-    "vi": "vietnamese",
-    "he": "hebrew",
-    "el": "greek",
-    "ms": "malay",
-    "ta": "tamil",
-    "th": "thai",
-    "ur": "urdu",
-    "la": "latin",
-    "mi": "maori",
-    "ml": "malayalam",
-    "cy": "welsh",
-    "te": "telugu",
-    "fa": "persian",
-    "bn": "bengali",
-    "az": "azerbaijani",
-    "kn": "kannada",
-    "mk": "macedonian",
-    "br": "breton",
-    "eu": "basque",
-    "is": "icelandic",
-    "hy": "armenian",
-    "ne": "nepali",
-    "mn": "mongolian",
-    "bs": "bosnian",
-    "kk": "kazakh",
-    "sq": "albanian",
-    "sw": "swahili",
-    # Qwen3-ASR reports Filipino as "fil"; Whisper only knows "tl" (Tagalog) above.
-    "fil": "filipino",
-    "gl": "galician",
-    "mr": "marathi",
-    "pa": "punjabi",
-    "si": "sinhala",
-    "km": "khmer",
-    "sn": "shona",
-    "yo": "yoruba",
-    "so": "somali",
-    "af": "afrikaans",
-    "oc": "occitan",
-    "ka": "georgian",
-    "be": "belarusian",
-    "tg": "tajik",
-    "sd": "sindhi",
-    "gu": "gujarati",
-    "am": "amharic",
-    "yi": "yiddish",
-    "lo": "lao",
-    "uz": "uzbek",
-    "fo": "faroese",
-    "ht": "haitian creole",
-    "ps": "pashto",
-    "tk": "turkmen",
-    "nn": "nynorsk",
-    "mt": "maltese",
-    "sa": "sanskrit",
-    "lb": "luxembourgish",
-    "my": "myanmar",
-    "bo": "tibetan",
-    "tl": "tagalog",
-    "mg": "malagasy",
-    "as": "assamese",
-    "tt": "tatar",
-    "haw": "hawaiian",
-    "ln": "lingala",
-    "ha": "hausa",
-    "ba": "bashkir",
-    "jw": "javanese",
-    "su": "sundanese",
-    "yue": "cantonese",
-}
+def remove_markdown(text: str) -> str:
+    """Strip common Markdown delimiters while preserving the enclosed text.
+
+    Must run on complete text, not per-token deltas: a delimiter run can arrive
+    split across two streaming chunks.
+    """
+    text, protected_code = _protect_markdown_code(text, keep_delimiters=False)
+    text = MARKDOWN_HEADING_PATTERN.sub("", text)
+    text = MARKDOWN_BULLET_PATTERN.sub("", text)
+    text = MARKDOWN_BOUNDARY_EMPHASIS_PATTERN.sub(r"\g<body>", text)
+    return _restore_markdown_code(text, protected_code)
+
+
+# Variation selectors only choose a glyph (emoji/text style, ideograph variants) and
+# are not spoken; dropping them also removes the U+FE0F left by emoji.
+_VARIATION_SELECTORS = frozenset([*range(0xFE00, 0xFE10), *range(0xE0100, 0xE01F0)])
+_JOINERS = "\u200c\u200d"
+
+
+def remove_unspeechable(text: str) -> str:
+    """Keep only speechable characters: letters, digits, punctuation, whitespace.
+    support unicode characters (english, arabic, chinese, japanese, korean, etc.)
+
+    Combining marks (Indic vowel signs and viramas, Thai tone marks, Arabic
+    harakat, decomposed accents) and the zero-width joiners that Persian and
+    Indic scripts use inside words are kept next to the letters they modify.
+    Marks that belong to an emoji (variation selectors, keycap enclosures) are
+    dropped with it.
+
+    Use remove_unspeechable_delta for a stream split across chunks. Markdown stripping is
+    intentionally not included here -- unlike character filtering, it needs
+    complete text (see remove_markdown), so callers apply it separately once a
+    full sentence exists.
+    """
+    return remove_unspeechable_delta(text, None)[0]
+
+
+def remove_unspeechable_delta(text: str, previous: str | None) -> tuple[str, str | None]:
+    """Carry the last kept source character, or an empty string if it was dropped."""
+    text = text.translate(SMART_PUNCT_TRANSLATION)
+    kept: list[str] = []
+    for index, char in enumerate(text):
+        keep = SPEECHABLE_PATTERN.match(char) is None
+        if not keep and previous != "":
+            if char in _JOINERS and previous is not None:
+                keep = unicodedata.category(previous)[0] in "LM"
+            elif char in _JOINERS:
+                following = text[index + 1 : index + 2]
+                # First in a delta: the previous character is not known. Streamed emoji
+                # sequences arrive one code point per delta, so a ZWJ that ends a delta
+                # is dropped; a ZWNJ is kept for Persian.
+                keep = unicodedata.category(following)[0] in "LM" if following else char == "\u200c"
+            else:
+                keep = unicodedata.category(char) in ("Mn", "Mc") and ord(char) not in _VARIATION_SELECTORS
+        if keep:
+            kept.append(char)
+        previous = char if keep else ""
+    return "".join(kept), previous
 
 
 def format_language_instruction(lang_name: str) -> str:
@@ -348,6 +271,30 @@ def language_name_for_prompt(language_code: Optional[str], *, enable: bool) -> O
         return None
     _, lang_name = resolve_auto_language(language_code)
     return lang_name
+
+
+def format_current_date(now: datetime) -> str:
+    """Build the ``--llm_current_date`` line, e.g. 'Today is Wednesday, November 4, 2026.'"""
+    return f"Today is {now:%A}, {now:%B} {now.day}, {now.year}."
+
+
+def current_date_for_prompt(*, enable: bool, timezone: Optional[tzinfo] = None) -> Optional[str]:
+    """Today's date line for the system prompt; call per request so it rolls over at midnight."""
+    if not enable:
+        return None
+    return format_current_date(datetime.now(timezone))
+
+
+def prompt_timezone(name: Optional[str]) -> Optional[ZoneInfo]:
+    """Resolve ``--llm_timezone`` to a ``ZoneInfo``, or ``None`` for the server's local time."""
+    if not name:
+        return None
+    try:
+        return ZoneInfo(name)
+    except ZoneInfoNotFoundError:
+        raise ValueError(
+            f"Unknown --llm_timezone {name!r}: use an IANA name like 'America/New_York' (on Windows, install 'tzdata')"
+        ) from None
 
 
 def resolve_auto_language(language_code: Optional[str]) -> tuple[Optional[str], Optional[str]]:

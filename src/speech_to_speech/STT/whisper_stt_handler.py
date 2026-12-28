@@ -2,19 +2,20 @@ from __future__ import annotations
 
 import logging
 import re
+from time import perf_counter
 from typing import Any, Iterator, Optional
 
 import numpy as np
 import torch
-from rich.console import Console
 from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
 
+from speech_to_speech.pipeline.console import console
 from speech_to_speech.pipeline.handler_types import STTIn, STTOut
 from speech_to_speech.pipeline.messages import PartialTranscription, Transcription
 from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
+from speech_to_speech.utils.utils import TORCH_DEVICES, resolve_device
 
 logger = logging.getLogger(__name__)
-console = Console()
 
 SUPPORTED_LANGUAGES = [
     "en",
@@ -59,10 +60,12 @@ class WhisperSTTHandler(BaseSTTHandler):
         language: Optional[str] = None,
         gen_kwargs: dict[str, Any] = {},
     ) -> None:
-        self.device = device
+        self.device = resolve_device(device, TORCH_DEVICES, "Whisper STT")
         self.torch_dtype = getattr(torch, torch_dtype)
         self.compile_mode = compile_mode
-        self.gen_kwargs = gen_kwargs
+        # Copy before adding the language so handlers and caller-owned config stay isolated.
+        self.gen_kwargs = dict(gen_kwargs)
+        language = self.canonical_language(language)
         self.start_language = language
         self.last_language = language if language != "auto" else None
         if self.last_language is not None:
@@ -72,7 +75,14 @@ class WhisperSTTHandler(BaseSTTHandler):
         self.model = AutoModelForSpeechSeq2Seq.from_pretrained(
             model_name,
             torch_dtype=self.torch_dtype,
-        ).to(device)
+        ).to(self.device)
+
+        # English-only Transformers checkpoints reject even task="transcribe" and language="en".
+        if self._english_only:
+            if self.gen_kwargs.get("task") == "transcribe":
+                self.gen_kwargs.pop("task")
+            if str(self.gen_kwargs.get("language")).strip().lower() in {"en", "english"}:
+                self.gen_kwargs.pop("language")
 
         # compile
         if self.compile_mode:
@@ -217,6 +227,10 @@ class WhisperSTTHandler(BaseSTTHandler):
 
         return self._code_from_language_tokens(token_ids[:_LANGUAGE_TOKEN_SCAN_DEPTH])
 
+    @property
+    def _english_only(self) -> bool:
+        return getattr(getattr(self.model, "generation_config", None), "is_multilingual", None) is False
+
     def _forced_language(self) -> Optional[str]:
         """The language explicitly requested for generation, if any."""
         forced = self.gen_kwargs.get("language")
@@ -224,13 +238,19 @@ class WhisperSTTHandler(BaseSTTHandler):
 
     def process(self, vad_audio: STTIn) -> Iterator[STTOut]:
         logger.debug("infering whisper...")
+        started_at_s = perf_counter()
 
         input_features = self.prepare_model_inputs(vad_audio.audio)
-        forced_language = self._forced_language()
+        selected = vad_audio.runtime_config.selected_language if vad_audio.runtime_config else None
+        forced_language = self._forced_language() if selected is None else None if selected == "auto" else selected
 
         gen_kwargs: dict[str, Any] = dict(self.gen_kwargs)
-        language_code = forced_language
-        if forced_language is None:
+        if selected is not None:
+            gen_kwargs.pop("language", None)
+            if forced_language is not None and not self._english_only:
+                gen_kwargs["language"] = forced_language
+        language_code = "en" if self._english_only else forced_language
+        if language_code is None:
             # Auto-detect mode: ask Whisper which language this is, then force it so the
             # transcription and the reported code cannot disagree.
             encoder_outputs, detected = self._detect_language(input_features)
@@ -245,15 +265,16 @@ class WhisperSTTHandler(BaseSTTHandler):
         if language_code is None:
             # detect_language() was unavailable. Fall back to a prefix token if this version
             # emits one, then to the last known language, and only then to the default.
-            language_code = self._language_from_prefix(pred_ids) or self.last_language or DEFAULT_LANGUAGE
+            fallback = None if selected == "auto" else self.last_language
+            language_code = self._language_from_prefix(pred_ids) or fallback or DEFAULT_LANGUAGE
 
         # Report whatever language was actually transcribed, even if it is outside
         # SUPPORTED_LANGUAGES -- discarding a correct transcription because its language is
         # not on a downstream allowlist is the bug this handler had. Only remember supported
         # languages, so an unsupported one never becomes the sticky fallback.
-        if language_code in SUPPORTED_LANGUAGES:
+        if language_code in SUPPORTED_LANGUAGES and (selected is None or selected == "auto"):
             self.last_language = language_code
-        else:
+        elif language_code not in SUPPORTED_LANGUAGES:
             logger.warning("Whisper detected unsupported language: %s", language_code)
 
         pred_text = self.processor.batch_decode(pred_ids, skip_special_tokens=True, decode_with_timestamps=False)[0]
@@ -262,21 +283,12 @@ class WhisperSTTHandler(BaseSTTHandler):
         console.print(f"[yellow]USER: {pred_text}")
         logger.debug(f"Language Code Whisper: {language_code}")
 
-        if self.start_language == "auto":
+        if selected == "auto" or (selected is None and self.start_language == "auto"):
             language_code += "-auto"
 
         if vad_audio.mode == "progressive":
-            yield PartialTranscription(
-                text=pred_text,
-                turn_id=vad_audio.turn_id,
-                turn_revision=vad_audio.turn_revision,
-            )
+            yield PartialTranscription.from_audio(vad_audio, pred_text)
             return
 
-        yield Transcription(
-            text=pred_text,
-            language_code=language_code,
-            turn_id=vad_audio.turn_id,
-            turn_revision=vad_audio.turn_revision,
-            speech_stopped_at_s=vad_audio.created_at_s,
-        )
+        self._record_final_stt(vad_audio, perf_counter() - started_at_s)
+        yield Transcription.from_audio(vad_audio, pred_text, language_code)

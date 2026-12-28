@@ -1,4 +1,5 @@
 import json
+import logging
 
 import pytest
 
@@ -9,117 +10,65 @@ from speech_to_speech.LLM.tool_call.function_call import (
     parse_function_call,
 )
 from speech_to_speech.LLM.tool_call.function_tool import FunctionTool
-
-# ---------------------------------------------------------------------------
-# parse_function_call – single calls
-# ---------------------------------------------------------------------------
+from speech_to_speech.pipeline.transcript_logging import set_log_transcripts
 
 
-class TestParseFunctionCall:
-    @pytest.mark.parametrize(
-        "call_str, expected_name, expected_params",
-        [
-            ("mobile.home()", "mobile.home", {}),
-            ("mobile.back()", "mobile.back", {}),
-            ("mobile.open_app(app_name='drupe')", "mobile.open_app", {"app_name": "drupe"}),
-            ("mobile.long_press(x=0.799, y=0.911)", "mobile.long_press", {"x": 0.799, "y": 0.911}),
-            ("mobile.terminate(status='success')", "mobile.terminate", {"status": "success"}),
-            ("answer('text')", "answer", {"__arg_0__": "text"}),
-            ("pyautogui.hscroll(page=-0.1)", "pyautogui.hscroll", {"page": -0.1}),
-            ("pyautogui.scroll(page=-0.1)", "pyautogui.scroll", {"page": -0.1}),
-            ("pyautogui.scroll(0.13)", "pyautogui.scroll", {"__arg_0__": 0.13}),
-            ("pyautogui.click(x=0.8102, y=0.9463)", "pyautogui.click", {"x": 0.8102, "y": 0.9463}),
-            ("pyautogui.hotkey(keys=['ctrl', 'c'])", "pyautogui.hotkey", {"keys": ["ctrl", "c"]}),
-            ("pyautogui.press(keys='enter')", "pyautogui.press", {"keys": "enter"}),
-            ("pyautogui.press(keys=['enter'])", "pyautogui.press", {"keys": ["enter"]}),
-            ("pyautogui.moveTo(x=0.04, y=0.405)", "pyautogui.moveTo", {"x": 0.04, "y": 0.405}),
-            ("pyautogui.write(message='bread buns')", "pyautogui.write", {"message": "bread buns"}),
-            ("pyautogui.dragTo(x=0.8102, y=0.9463)", "pyautogui.dragTo", {"x": 0.8102, "y": 0.9463}),
-        ],
-    )
-    def test_single_call(self, call_str, expected_name, expected_params):
-        results = parse_function_call(call_str)
-        assert len(results) == 1
-        assert results[0].function_name == expected_name
-        assert results[0].parameters == expected_params
-
-    def test_swipe_with_list_params(self):
-        results = parse_function_call("mobile.swipe(from_coord=[0.581, 0.898], to_coord=[0.601, 0.518])")
-        assert len(results) == 1
-        assert results[0].function_name == "mobile.swipe"
-        assert results[0].parameters["from_coord"] == [0.581, 0.898]
-        assert results[0].parameters["to_coord"] == [0.601, 0.518]
-
-
-# ---------------------------------------------------------------------------
-# parse_function_call – multiple positional arguments
-# ---------------------------------------------------------------------------
-
-
-class TestPositionalArguments:
-    def test_bare_identifiers(self):
-        results = parse_function_call("function(arg1, arg2, arg3)")
-        assert len(results) == 1
-        assert results[0].function_name == "function"
-
-    def test_mixed_positional_and_named(self):
-        results = parse_function_call("function('hello', 123, x=0.5)")
-        r = results[0]
-        assert r.parameters["__arg_0__"] == "hello"
-        assert r.parameters["__arg_1__"] == 123
-        assert r.parameters["x"] == 0.5
-
-    def test_positional_with_named_trailing(self):
-        results = parse_function_call("function(arg1, arg2, named_param='value')")
-        assert results[0].parameters["named_param"] == "value"
-
-    def test_many_positional(self):
-        results = parse_function_call("function(1, 2, 3, 4, 5)")
-        r = results[0]
-        for i in range(5):
-            assert r.parameters[f"__arg_{i}__"] == i + 1
-
-    def test_strings_with_kwargs(self):
-        results = parse_function_call("function('a', 'b', 'c', x=1, y=2)")
-        r = results[0]
-        assert r.parameters["__arg_0__"] == "a"
-        assert r.parameters["__arg_1__"] == "b"
-        assert r.parameters["__arg_2__"] == "c"
-        assert r.parameters["x"] == 1
-        assert r.parameters["y"] == 2
-
-
-# ---------------------------------------------------------------------------
-# parse_function_call – nested parens / special characters (Bug 1 fixes)
-# ---------------------------------------------------------------------------
-
-
-class TestNestedParens:
-    def test_closing_paren_inside_string(self):
-        results = parse_function_call("tool(msg='hello ) world')")
-        assert len(results) == 1
-        assert results[0].function_name == "tool"
-        assert results[0].parameters == {"msg": "hello ) world"}
-
-    def test_tuple_argument(self):
-        results = parse_function_call("tool(x=(1, 2))")
-        assert len(results) == 1
-        assert results[0].parameters == {"x": [1, 2]}
-
-    def test_dict_with_paren_in_value(self):
-        results = parse_function_call("tool(a={'nested': ')'})")
-        assert len(results) == 1
-        assert results[0].parameters == {"a": {"nested": ")"}}
-
-    def test_mixed_nested_structures(self):
-        results = parse_function_call("tool(items=[1, (2, 3), 4])")
-        assert len(results) == 1
-        assert results[0].parameters == {"items": [1, [2, 3], 4]}
-
-
-# ---------------------------------------------------------------------------
-# parse_function_call – multi-line (multiple calls)
-# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "source,name,parameters",
+    [
+        ("mobile.home()", "mobile.home", {}),
+        ("mobile.back()", "mobile.back", {}),
+        ("mobile.open_app(app_name='drupe')", "mobile.open_app", {"app_name": "drupe"}),
+        ("mobile.long_press(x=0.799, y=0.911)", "mobile.long_press", {"x": 0.799, "y": 0.911}),
+        ("mobile.terminate(status='success')", "mobile.terminate", {"status": "success"}),
+        ("answer('text')", "answer", {"__arg_0__": "text"}),
+        ("pyautogui.hscroll(page=-0.1)", "pyautogui.hscroll", {"page": -0.1}),
+        ("pyautogui.scroll(page=-0.1)", "pyautogui.scroll", {"page": -0.1}),
+        ("pyautogui.scroll(0.13)", "pyautogui.scroll", {"__arg_0__": 0.13}),
+        ("pyautogui.click(x=0.8102, y=0.9463)", "pyautogui.click", {"x": 0.8102, "y": 0.9463}),
+        ("pyautogui.hotkey(keys=['ctrl', 'c'])", "pyautogui.hotkey", {"keys": ["ctrl", "c"]}),
+        ("pyautogui.press(keys='enter')", "pyautogui.press", {"keys": "enter"}),
+        ("pyautogui.press(keys=['enter'])", "pyautogui.press", {"keys": ["enter"]}),
+        ("pyautogui.moveTo(x=0.04, y=0.405)", "pyautogui.moveTo", {"x": 0.04, "y": 0.405}),
+        ("pyautogui.write(message='bread buns')", "pyautogui.write", {"message": "bread buns"}),
+        ("pyautogui.dragTo(x=0.8102, y=0.9463)", "pyautogui.dragTo", {"x": 0.8102, "y": 0.9463}),
+        (
+            "mobile.swipe(from_coord=[0.581, 0.898], to_coord=[0.601, 0.518])",
+            "mobile.swipe",
+            {"from_coord": [0.581, 0.898], "to_coord": [0.601, 0.518]},
+        ),
+        ("function(arg1, arg2, arg3)", "function", {"__arg_0__": "arg1", "__arg_1__": "arg2", "__arg_2__": "arg3"}),
+        ("function('hello', 123, x=0.5)", "function", {"__arg_0__": "hello", "__arg_1__": 123, "x": 0.5}),
+        (
+            "function(arg1, arg2, named_param='value')",
+            "function",
+            {"__arg_0__": "arg1", "__arg_1__": "arg2", "named_param": "value"},
+        ),
+        (
+            "function(1, 2, 3, 4, 5)",
+            "function",
+            {"__arg_0__": 1, "__arg_1__": 2, "__arg_2__": 3, "__arg_3__": 4, "__arg_4__": 5},
+        ),
+        (
+            "function('a', 'b', 'c', x=1, y=2)",
+            "function",
+            {"__arg_0__": "a", "__arg_1__": "b", "__arg_2__": "c", "x": 1, "y": 2},
+        ),
+        (
+            "set_alarm(enabled=true, snooze=false, label=null, tone=chime)",
+            "set_alarm",
+            {"enabled": True, "snooze": False, "label": None, "tone": "chime"},
+        ),
+        ("tool(msg='hello ) world')", "tool", {"msg": "hello ) world"}),
+        ("tool(x=(1, 2))", "tool", {"x": [1, 2]}),
+        ("tool(a={'nested': ')' })", "tool", {"a": {"nested": ")"}}),
+        ("tool(items=[1, (2, 3), 4])", "tool", {"items": [1, [2, 3], 4]}),
+    ],
+)
+def test_single_call(source, name, parameters):
+    (call,) = parse_function_call(source)
+    assert call.function_name == name
+    assert call.parameters == parameters
 
 
 class TestMultiLineParsing:
@@ -129,11 +78,6 @@ class TestMultiLineParsing:
         assert len(results) == 2
         assert results[0].function_name == "mobile.wait"
         assert results[1].function_name == "mobile.swipe"
-
-
-# ---------------------------------------------------------------------------
-# extract_function_calls_from_text
-# ---------------------------------------------------------------------------
 
 
 class TestExtractFromText:
@@ -165,6 +109,12 @@ class TestExtractFromText:
         assert "do.a" in names
         assert "do.b" in names
         assert len(calls) == 2
+
+    def test_indented_multiline_code_block(self):
+        text = "Here:\n<code>\n    do.a(x=1)\n    do.b()\n</code>\nDone."
+        outside, calls = extract_function_calls_from_text(text, block_regex=self.CODE_BLOCK_REGEX)
+        assert [c.function_name for c in calls] == ["do.a", "do.b"]
+        assert calls[0].parameters == {"x": 1}
 
     def test_multiple_code_blocks(self):
         text = "Step 1\n<code>a.first()</code>\nStep 2\n<code>b.second()</code>\nDone"
@@ -210,11 +160,6 @@ class TestExtractFromText:
         assert calls[0].parameters == {"question": "What is in front of me?"}
 
 
-# ---------------------------------------------------------------------------
-# to_realtime_function_tool_call – arg stripping & validation (Bug 2 fixes)
-# ---------------------------------------------------------------------------
-
-
 def _make_tool(name: str, properties: dict, required: list[str] | None = None) -> FunctionTool:
     schema = {"type": "object", "properties": properties}
     if required is not None:
@@ -223,17 +168,20 @@ def _make_tool(name: str, properties: dict, required: list[str] | None = None) -
 
 
 class TestToRealtimeToolCall:
-    def test_positional_args_stripped_when_required_present(self):
+    def test_json_boolean_reaches_tool_arguments_as_boolean(self):
+        tool = _make_tool("set_alarm", {"enabled": {"type": "boolean"}}, required=["enabled"])
+        call = parse_function_call("set_alarm(enabled=true)")[0]
+        assert json.loads(call.to_realtime_function_tool_call([tool]).arguments) == {"enabled": True}
+
+    def test_positional_and_named_for_same_parameter_raises(self):
         fc = FunctionToolCall(
             function_name="greet",
             parameters={"__arg_0__": 1, "msg": "hi"},
             original_string="greet(1, msg='hi')",
         )
         tool = _make_tool("greet", {"msg": {"type": "string"}}, required=["msg"])
-        result = fc.to_realtime_function_tool_call([tool])
-        args = json.loads(result.arguments)
-        assert "__arg_0__" not in args
-        assert args == {"msg": "hi"}
+        with pytest.raises(ValueError, match="both a positional and a named value"):
+            fc.to_realtime_function_tool_call([tool])
 
     def test_undeclared_args_stripped_when_required_present(self):
         fc = FunctionToolCall(
@@ -247,17 +195,27 @@ class TestToRealtimeToolCall:
         assert "bogus" not in args
         assert args == {"msg": "hi"}
 
-    def test_raises_when_required_missing_after_strip(self):
+    def test_positional_binds_and_undeclared_named_still_stripped(self):
         fc = FunctionToolCall(
             function_name="greet",
             parameters={"__arg_0__": 1, "bogus": 2},
             original_string="greet(1, bogus=2)",
         )
         tool = _make_tool("greet", {"msg": {"type": "string"}}, required=["msg"])
+        result = fc.to_realtime_function_tool_call([tool])
+        assert json.loads(result.arguments) == {"msg": 1}
+
+    def test_raises_when_required_missing_and_nothing_to_bind(self):
+        fc = FunctionToolCall(
+            function_name="greet",
+            parameters={"bogus": 2},
+            original_string="greet(bogus=2)",
+        )
+        tool = _make_tool("greet", {"msg": {"type": "string"}}, required=["msg"])
         with pytest.raises(ValueError, match="Missing required"):
             fc.to_realtime_function_tool_call([tool])
 
-    def test_succeeds_with_no_required_after_full_strip(self):
+    def test_optional_only_tool_keeps_the_positional_value(self):
         fc = FunctionToolCall(
             function_name="noop",
             parameters={"__arg_0__": 1, "yy": 2},
@@ -265,8 +223,7 @@ class TestToRealtimeToolCall:
         )
         tool = _make_tool("noop", {"x": {"type": "integer"}})
         result = fc.to_realtime_function_tool_call([tool])
-        args = json.loads(result.arguments)
-        assert args == {}
+        assert json.loads(result.arguments) == {"x": 1}
 
     def test_no_collision_with_real_arg_prefix(self):
         """A real parameter named 'arg_0' should NOT be stripped."""
@@ -283,3 +240,161 @@ class TestToRealtimeToolCall:
         result = fc.to_realtime_function_tool_call([tool])
         args = json.loads(result.arguments)
         assert args == {"arg_0": 10, "x": 5}
+
+
+class TestPositionalArgumentBinding:
+    """Positional calls bind against the signature the tool prompt renders."""
+
+    def test_single_positional_binds_to_required_parameter(self):
+        tool = _make_tool("list_slots", {"month": {"type": "string"}}, required=["month"])
+        (call,) = parse_function_call("list_slots('June')")
+        result = call.to_realtime_function_tool_call([tool])
+        assert result.name == "list_slots"
+        assert json.loads(result.arguments) == {"month": "June"}
+
+    def test_multiple_positionals_bind_in_order(self):
+        tool = _make_tool(
+            "hold_slot",
+            {"date": {"type": "string"}, "time": {"type": "string"}},
+            required=["date", "time"],
+        )
+        (call,) = parse_function_call("hold_slot('2026-06-01', '14:30')")
+        result = call.to_realtime_function_tool_call([tool])
+        assert json.loads(result.arguments) == {"date": "2026-06-01", "time": "14:30"}
+
+    def test_mixed_positional_and_named(self):
+        tool = _make_tool(
+            "hold_slot",
+            {"date": {"type": "string"}, "time": {"type": "string"}},
+            required=["date"],
+        )
+        (call,) = parse_function_call("hold_slot('2026-06-01', time='14:30')")
+        result = call.to_realtime_function_tool_call([tool])
+        assert json.loads(result.arguments) == {"date": "2026-06-01", "time": "14:30"}
+
+    def test_named_only_call_is_unchanged(self):
+        tool = _make_tool("list_slots", {"month": {"type": "string"}}, required=["month"])
+        (call,) = parse_function_call("list_slots(month='June')")
+        result = call.to_realtime_function_tool_call([tool])
+        assert json.loads(result.arguments) == {"month": "June"}
+
+    def test_binds_against_signature_order_not_schema_order(self):
+        # signature_from_schema moves required-without-default parameters first,
+        # so a positional value binds to 'month', not to the optional 'limit'.
+        tool = _make_tool(
+            "list_slots",
+            {"limit": {"type": "integer", "default": 10}, "month": {"type": "string"}},
+            required=["month"],
+        )
+        (call,) = parse_function_call("list_slots('June')")
+        result = call.to_realtime_function_tool_call([tool])
+        assert json.loads(result.arguments) == {"month": "June"}
+
+    def test_positional_can_fill_an_optional_parameter(self):
+        tool = _make_tool(
+            "list_slots",
+            {"month": {"type": "string"}, "limit": {"type": "integer", "default": 10}},
+            required=["month"],
+        )
+        (call,) = parse_function_call("list_slots('June', 5)")
+        result = call.to_realtime_function_tool_call([tool])
+        assert json.loads(result.arguments) == {"month": "June", "limit": 5}
+
+    def test_too_many_positionals_raise(self):
+        tool = _make_tool("list_slots", {"month": {"type": "string"}}, required=["month"])
+        (call,) = parse_function_call("list_slots('June', 5)")
+        with pytest.raises(ValueError, match="Too many positional arguments"):
+            call.to_realtime_function_tool_call([tool])
+
+    def test_duplicate_positional_and_named_raises(self):
+        tool = _make_tool("list_slots", {"month": {"type": "string"}}, required=["month"])
+        (call,) = parse_function_call("list_slots('June', month='July')")
+        with pytest.raises(ValueError, match="both a positional and a named value"):
+            call.to_realtime_function_tool_call([tool])
+
+    def test_without_tools_positional_arguments_are_still_dropped(self):
+        (call,) = parse_function_call("list_slots('June')")
+        result = call.to_realtime_function_tool_call()
+        assert json.loads(result.arguments) == {}
+
+    def test_issue_577_ordering_example(self):
+        # From the issue: properties declared limit, then required query, render
+        # as search(query: str, limit: int = None), so the first positional
+        # argument binds to query.
+        tool = _make_tool(
+            "search",
+            {"limit": {"type": "integer"}, "query": {"type": "string"}},
+            required=["query"],
+        )
+        assert tool.to_code_prompt(include_args_doc=False).startswith("def search(query: str, limit: int = None)")
+        (call,) = parse_function_call("search('slots in June')")
+        result = call.to_realtime_function_tool_call([tool])
+        assert json.loads(result.arguments) == {"query": "slots in June"}
+
+    def test_positional_call_on_a_no_parameter_tool_raises(self):
+        tool = _make_tool("ping", {})
+        (call,) = parse_function_call("ping('now')")
+        with pytest.raises(ValueError, match="Too many positional arguments"):
+            call.to_realtime_function_tool_call([tool])
+
+
+class TestJsonToolCallBlocks:
+    """Native ``<tool_call>{json}</tool_call>`` blocks (Qwen, Hermes-style)."""
+
+    def test_single_call(self):
+        from speech_to_speech.LLM.tool_call.function_call import parse_json_tool_call_block
+
+        block = '<tool_call>\n{"name": "step_forward", "arguments": {"steps": 1}}\n</tool_call>'
+        (fc,) = parse_json_tool_call_block(block)
+        assert fc.function_name == "step_forward"
+        assert fc.parameters == {"steps": 1}
+
+    def test_list_and_string_arguments(self):
+        from speech_to_speech.LLM.tool_call.function_call import parse_json_tool_call_block
+
+        block = '<tool_call>[{"name": "a", "arguments": "{\\"x\\": 2}"}, {"name": "b", "parameters": {}}]</tool_call>'
+        calls = parse_json_tool_call_block(block)
+        assert [(c.function_name, c.parameters) for c in calls] == [("a", {"x": 2}), ("b", {})]
+
+    def test_malformed_json_returns_nothing(self):
+        from speech_to_speech.LLM.tool_call.function_call import parse_json_tool_call_block
+
+        assert parse_json_tool_call_block("<tool_call>{not json}</tool_call>") == []
+        assert parse_json_tool_call_block('<tool_call>{"arguments": {}}</tool_call>') == []
+
+    def test_malformed_json_warning_respects_transcript_logging(self, caplog, monkeypatch):
+        private_value = "account-number-8675309"
+        block = '<tool_call>{"name":"remember","arguments":{"note":"' + private_value + '"},}</tool_call>'
+        monkeypatch.setattr("speech_to_speech.pipeline.transcript_logging._log_transcripts", False)
+        with caplog.at_level(logging.WARNING, logger=function_call_module.__name__):
+            assert function_call_module.parse_json_tool_call_block(block) == []
+        assert "Ignoring malformed <tool_call> block" in caplog.text
+        assert private_value not in caplog.text
+
+        caplog.clear()
+        set_log_transcripts(True)
+        with caplog.at_level(logging.WARNING, logger=function_call_module.__name__):
+            assert function_call_module.parse_json_tool_call_block(block) == []
+        assert private_value in caplog.text
+
+    @pytest.mark.parametrize("arguments", ["{not json}", [99], None, "", "[]", "null", 42])
+    def test_invalid_arguments_do_not_become_empty_calls(self, arguments):
+        from speech_to_speech.LLM.tool_call.function_call import parse_json_tool_call_block
+
+        block = "<tool_call>" + json.dumps({"name": "dance", "arguments": arguments}) + "</tool_call>"
+        assert parse_json_tool_call_block(block) == []
+
+    @pytest.mark.parametrize("arguments", [{}, "{}"])
+    def test_valid_empty_arguments_are_preserved(self, arguments):
+        from speech_to_speech.LLM.tool_call.function_call import parse_json_tool_call_block
+
+        block = "<tool_call>" + json.dumps({"name": "dance", "arguments": arguments}) + "</tool_call>"
+        (call,) = parse_json_tool_call_block(block)
+        assert call.parameters == {}
+
+    def test_invalid_list_item_does_not_drop_valid_sibling(self):
+        from speech_to_speech.LLM.tool_call.function_call import parse_json_tool_call_block
+
+        block = '<tool_call>[{"name":"bad","arguments":"{broken}"},{"name":"dance","arguments":{}}]</tool_call>'
+        calls = parse_json_tool_call_block(block)
+        assert [(call.function_name, call.parameters) for call in calls] == [("dance", {})]
