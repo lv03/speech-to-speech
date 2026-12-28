@@ -25,7 +25,7 @@ browser connects directly to that URL, shown read-only in Settings.
 Endpoints:
   GET  /api/config           -> { search, lb, allowDirect, s2sUrl, rtc, iceServers, auth }
   GET  /api/me               -> login + tier + remaining budget (LB mode only)
-  POST /api/search           -> { results, answer }  Google via Serper.dev
+  POST /api/search           -> { results, answer }  Google via Serper.dev (gated on a Space)
   POST /api/calls            -> proxies the WebRTC SDP offer to <s2s>/v1/realtime/calls
   POST /api/session          -> proxies <LB>/session: a grant, or a queue ticket
   GET  /api/queue/{id}       -> proxies <LB>/queue/{id}: position, or a grant on claim
@@ -48,7 +48,7 @@ import os
 from urllib.parse import urlsplit, urlunsplit
 
 import auth
-import httpx
+import httpx2
 import limiter
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
@@ -64,6 +64,11 @@ SERPER_KEY = os.environ.get("SERPER_API_KEY", "").strip()
 # When empty, the user may instead set a direct s2s server URL in Settings and the
 # browser connects to it straight (no load balancer).
 LOAD_BALANCER_URL = os.environ.get("LOAD_BALANCER_URL", "").strip()
+# Optional service credential for the Hugging Face Inference Endpoint ingress in
+# front of the load balancer. Keep this separate from the visitor's OAuth token:
+# ingress consumes the standard Authorization header, while the load-balancer
+# app receives the dedicated Reachy header below for per-user attribution.
+LB_HF_TOKEN = os.environ.get("LB_HF_TOKEN", "").strip()
 # Direct s2s server URL pinned by the deploy. Takes priority over the load
 # balancer: when set, ALL LB logic is disabled (no /api/session proxy, no queue,
 # no limiter, no sign-in) and the browser connects to this URL directly. Unlike
@@ -133,6 +138,14 @@ SERPER_URL = "https://google.serper.dev/search"
 MAX_RESULTS = 5
 HERE = os.path.dirname(os.path.abspath(__file__))
 LB_USER_AGENT = "speech-to-speech-demo"
+LB_FAILURE_HEADER_NAMES = (
+    "content-type",
+    "server",
+    "x-request-id",
+    "ratelimit",
+    "ratelimit-policy",
+    "retry-after",
+)
 
 app = FastAPI(title="s2s-demo")
 
@@ -155,9 +168,43 @@ def agents_sdk_bundle():
         raise HTTPException(status_code=503, detail="Run npm ci in demo/")
     return FileResponse(path, media_type="text/javascript")
 
+
+LOCAL_VAD_ASSETS = {
+    "bundle.min.js": ("@ricky0123/vad-web", "text/javascript"),
+    "vad.worklet.bundle.min.js": ("@ricky0123/vad-web", "text/javascript"),
+    "silero_vad_v6.onnx": ("@ricky0123/vad-web", "application/octet-stream"),
+    "ort.wasm.min.js": ("onnxruntime-web", "text/javascript"),
+    "ort-wasm-simd-threaded.mjs": ("onnxruntime-web", "text/javascript"),
+    "ort-wasm-simd-threaded.wasm": ("onnxruntime-web", "application/wasm"),
+}
+
+
+@app.get("/vendor/local-vad/{filename}", include_in_schema=False)
+def local_vad_asset(filename: str):
+    """Serve pinned local inference assets in development and the Docker image."""
+    asset = LOCAL_VAD_ASSETS.get(filename)
+    if asset is None:
+        raise HTTPException(status_code=404)
+    package, media_type = asset
+    bundled = os.path.join(HERE, "vendor", "local-vad", filename)
+    installed = os.path.join(HERE, "node_modules", package, "dist", filename)
+    path = bundled if os.path.isfile(bundled) else installed
+    if not os.path.isfile(path):
+        raise HTTPException(status_code=503, detail="Run npm ci in demo/")
+    return FileResponse(path, media_type=media_type)
+
 # Wire HF OAuth before the app serves (no-op unless the OAuth env is present).
 # Sign-in only matters when we're metering (prod Space), so gate it on that.
 AUTH_ENABLED = LIMITER_ENABLED and auth.attach(app)
+# The Serper key is paid for. A Space is public, so there the key is only spent
+# for signed-in HF users (see _search_gate), which needs sign-in to be wired.
+# Off a Space (local dev) there's no one to protect it from.
+SERVER_SEARCH = bool(SERPER_KEY) and (AUTH_ENABLED or not SPACE_ID)
+if SERPER_KEY and not SERVER_SEARCH:
+    logger.warning(
+        "SERPER_API_KEY is set but this Space has no HF sign-in (needs "
+        "LOAD_BALANCER_URL + hf_oauth), so the server key is never used."
+    )
 
 
 @app.on_event("startup")
@@ -183,6 +230,9 @@ class SearchRequest(BaseModel):
     # Optional user-supplied key (fallback when the deploy has no server key).
     # Used for this request only; never stored.
     key: str | None = None
+    # The caller's granted conversation, so a search on the server key can be
+    # tied to a live session. camelCase like the other endpoints' JSON bodies.
+    sessionId: str | None = None
 
 
 @app.get("/api/config")
@@ -192,7 +242,7 @@ def config():
     whether HF sign-in is available, and whether the user may instead set a direct
     s2s server URL. The LB address itself is intentionally NOT included."""
     return {
-        "search": bool(SERPER_KEY),
+        "search": SERVER_SEARCH,
         "lb": bool(LOAD_BALANCER_URL),
         "allowDirect": not LOAD_BALANCER_URL,
         # Deploy-pinned direct s2s URL (empty when unset). Not a secret: the
@@ -234,24 +284,28 @@ async def me(request: Request):
 
 
 @app.post("/api/search")
-async def search(req: SearchRequest):
+async def search(req: SearchRequest, request: Request):
     """Proxy a Google search via Serper.dev. The key stays on the server unless
-    the user brought their own (then theirs is used for this request only)."""
+    the user brought their own (then theirs is used for this request only).
+    Spending the server's key goes through _search_gate first."""
     query = (req.query or "").strip()
     if not query:
         raise HTTPException(status_code=400, detail="Empty query.")
 
-    key = (req.key or "").strip() or SERPER_KEY
+    key = (req.key or "").strip()
     if not key:
-        # No server key and the user didn't supply one — search is unavailable.
-        raise HTTPException(status_code=503, detail="Search is not configured.")
+        if not SERVER_SEARCH:
+            # No usable server key and the user didn't supply one.
+            raise HTTPException(status_code=503, detail="Search is not configured.")
+        await _search_gate(request, req.sessionId or "")
+        key = SERPER_KEY
 
     headers = {"X-API-KEY": key, "Content-Type": "application/json"}
     payload = {"q": query, "num": MAX_RESULTS}
     try:
-        async with httpx.AsyncClient(timeout=12.0) as http:
+        async with httpx2.AsyncClient(timeout=12.0) as http:
             resp = await http.post(SERPER_URL, headers=headers, json=payload)
-    except httpx.RequestError as exc:
+    except httpx2.RequestError as exc:
         logger.warning("Serper unreachable: %r", exc)
         raise HTTPException(status_code=502, detail="Search provider unreachable.")
 
@@ -291,6 +345,28 @@ async def search(req: SearchRequest):
     return JSONResponse({"query": query, "answer": answer, "results": results})
 
 
+async def _search_gate(request: Request, session_id: str) -> None:
+    """Allow one search on the server's Serper key, or raise.
+
+    On a Space the caller must be a signed-in HF user (an anonymous identity is
+    only an IP + cookie, both cheap to rotate), in a live conversation: the
+    session the LB granted them, still heartbeating. Every tier, PRO included.
+    Everyone also gets at most LIMIT_SEARCH_PER_DAY searches a day. Off a Space
+    nothing is checked. Details are written for the model, which reads them
+    back to the user."""
+    if not SPACE_ID:
+        return
+    if auth.oauth_login_required_reason(request):
+        raise HTTPException(status_code=401, detail="Sign in with Hugging Face to use web search.")
+    tier, keys, _ = auth.resolve_identity(request)
+    if tier == "anon":
+        raise HTTPException(status_code=401, detail="Sign in with Hugging Face to use web search.")
+    if not await asyncio.to_thread(limiter.session_live, session_id, keys):
+        raise HTTPException(status_code=403, detail="Web search only works during a conversation.")
+    if not await asyncio.to_thread(limiter.take_search, keys):
+        raise HTTPException(status_code=429, detail="Daily web search limit reached.")
+
+
 @app.post("/api/calls")
 async def calls(request: Request):
     """Proxy the WebRTC SDP handshake to the pinned s2s server.
@@ -312,9 +388,9 @@ async def calls(request: Request):
     try:
         # Generous timeout: the s2s server waits for its own ICE gathering
         # (up to ~5 s) before returning the answer.
-        async with httpx.AsyncClient(timeout=15.0) as http:
+        async with httpx2.AsyncClient(timeout=15.0) as http:
             resp = await http.post(url, headers={"Content-Type": "application/sdp"}, content=offer)
-    except httpx.RequestError as exc:
+    except httpx2.RequestError as exc:
         logger.warning("s2s calls endpoint unreachable: %r", exc)
         raise HTTPException(status_code=502, detail="Speech service unreachable.")
 
@@ -370,13 +446,13 @@ async def session(request: Request):
 
     url = f"{LOAD_BALANCER_URL.rstrip('/')}/session"
     try:
-        async with httpx.AsyncClient(timeout=15.0) as http:
+        async with httpx2.AsyncClient(timeout=15.0) as http:
             lb = await http.post(
                 url,
                 headers=_load_balancer_headers(request),
                 content="{}",
             )
-    except httpx.RequestError as exc:
+    except httpx2.RequestError as exc:
         logger.warning("Load balancer unreachable: %r", exc)
         raise HTTPException(status_code=502, detail="Speech service unreachable.")
 
@@ -403,7 +479,7 @@ async def session(request: Request):
     if lb.status_code != 200:
         # The LB's error body may name the reason (e.g. capacity); it carries no
         # secret, so relay a trimmed copy.
-        logger.warning("Session handshake failed %s: %s", lb.status_code, lb.text[:300])
+        _log_load_balancer_failure("session handshake", lb)
         raise HTTPException(status_code=502, detail=f"Session handshake failed ({lb.status_code}).")
 
     data = lb.json()
@@ -435,21 +511,43 @@ def _login_required_response(reason: str, set_cookie=None) -> JSONResponse:
     return resp
 
 
-def _load_balancer_headers(request: Request) -> dict[str, str]:
+def _load_balancer_headers(request: Request | None = None) -> dict[str, str]:
     """Headers for the server-to-server session allocation request.
 
-    The dedicated authorization header matches the Reachy Mini client and lets
-    the load balancer validate and attribute an optional HF user token without
-    exposing it to browser JavaScript. Anonymous visitors send no credential.
+    A dedicated service token authenticates the Space to the HF ingress. The
+    signed-in visitor's OAuth token remains in the Reachy-specific header so the
+    load-balancer app can validate and attribute that user after ingress consumes
+    the standard Authorization header. When no service token is configured, a
+    signed-in user's token authenticates both hops; anonymous use remains allowed.
     """
     headers = {
         "Content-Type": "application/json",
         "User-Agent": LB_USER_AGENT,
     }
-    token = auth.current_access_token(request)
-    if token:
-        headers["X-Reachy-Mini-Authorization"] = f"Bearer {token}"
+    user_token = auth.current_access_token(request) if request is not None else None
+    gateway_token = LB_HF_TOKEN or user_token
+    if gateway_token:
+        headers["Authorization"] = f"Bearer {gateway_token}"
+    if user_token:
+        headers["X-Reachy-Mini-Authorization"] = f"Bearer {user_token}"
     return headers
+
+
+def _log_load_balancer_failure(operation: str, response: httpx2.Response) -> None:
+    """Log enough ingress metadata to diagnose failures without credentials."""
+    response_headers = {
+        name: value
+        for name in LB_FAILURE_HEADER_NAMES
+        if (value := response.headers.get(name))
+    }
+    body = " ".join(response.text[:500].split())
+    logger.warning(
+        "Load balancer %s failed status=%s headers=%s body=%s",
+        operation,
+        response.status_code,
+        response_headers,
+        body,
+    )
 
 
 @app.get("/api/queue/{queue_id}")
@@ -469,9 +567,9 @@ async def queue_status(queue_id: str, request: Request):
 
     url = f"{LOAD_BALANCER_URL.rstrip('/')}/queue/{queue_id}"
     try:
-        async with httpx.AsyncClient(timeout=15.0) as http:
-            lb = await http.get(url)
-    except httpx.RequestError as exc:
+        async with httpx2.AsyncClient(timeout=15.0) as http:
+            lb = await http.get(url, headers=_load_balancer_headers(request))
+    except httpx2.RequestError as exc:
         logger.warning("Load balancer unreachable: %r", exc)
         raise HTTPException(status_code=502, detail="Speech service unreachable.")
 
@@ -484,7 +582,7 @@ async def queue_status(queue_id: str, request: Request):
         return resp
 
     if lb.status_code != 200:
-        logger.warning("Queue poll failed %s: %s", lb.status_code, lb.text[:300])
+        _log_load_balancer_failure("queue poll", lb)
         raise HTTPException(status_code=502, detail=f"Queue poll failed ({lb.status_code}).")
 
     data = lb.json()
@@ -513,11 +611,11 @@ async def queue_status(queue_id: str, request: Request):
 
 
 @app.delete("/api/queue/{queue_id}")
-async def queue_leave(queue_id: str):
+async def queue_leave(queue_id: str, request: Request):
     """Leave the queue from the explicit 'Leave queue' button (a real fetch)."""
     if not LOAD_BALANCER_URL:
         raise HTTPException(status_code=404, detail="Not found.")
-    await _lb_leave(queue_id)
+    await _lb_leave(queue_id, request)
     return {"ok": True}
 
 
@@ -529,7 +627,7 @@ async def queue_end(request: Request):
         raise HTTPException(status_code=404, detail="Not found.")
     qid = await _queue_id(request)
     if qid:
-        await _lb_leave(qid)
+        await _lb_leave(qid, request)
     return {"ok": True}
 
 
@@ -537,15 +635,20 @@ async def _finalize_grant(data, keys, tier, tracked, set_cookie):
     """Shared grant tail (fast path or queue claim): reserve the first chunk, attach
     the metering fields the client needs, and set the anon cookie."""
     remaining = None
-    if tracked and data.get("session_id"):
+    if LIMITER_ENABLED and data.get("session_id"):
+        # Every grant is recorded so web search can require a live session;
+        # begin() only debits metered tiers.
         await asyncio.to_thread(limiter.begin, data["session_id"], keys, tier)
-        remaining = await asyncio.to_thread(limiter.remaining, keys, tier)
+        if tracked:
+            remaining = await asyncio.to_thread(limiter.remaining, keys, tier)
 
     data.update({
         "tier": tier,
         "limited": tracked,
         "remainingSec": remaining,
-        "heartbeatSec": limiter.HEARTBEAT_SEC,
+        # The client heartbeats every grant while the limiter is on (liveness
+        # for every tier, metering for the limited ones); off, nothing listens.
+        "heartbeatSec": limiter.HEARTBEAT_SEC if LIMITER_ENABLED else None,
     })
     resp = JSONResponse(data)
     if set_cookie:
@@ -553,13 +656,15 @@ async def _finalize_grant(data, keys, tier, tracked, set_cookie):
     return resp
 
 
-async def _lb_leave(queue_id: str) -> None:
+async def _lb_leave(queue_id: str, request: Request | None = None) -> None:
     """Best-effort: tell the LB to drop a waiting ticket."""
     url = f"{LOAD_BALANCER_URL.rstrip('/')}/queue/{queue_id}"
     try:
-        async with httpx.AsyncClient(timeout=5.0) as http:
-            await http.delete(url)
-    except httpx.RequestError as exc:
+        async with httpx2.AsyncClient(timeout=5.0) as http:
+            response = await http.delete(url, headers=_load_balancer_headers(request))
+            if response.status_code not in {200, 404}:
+                _log_load_balancer_failure("queue leave", response)
+    except httpx2.RequestError as exc:
         logger.warning("Queue leave failed: %r", exc)
 
 

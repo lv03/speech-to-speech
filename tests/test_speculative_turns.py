@@ -9,133 +9,284 @@ import torch
 
 from speech_to_speech.pipeline.events import SpeechStartedEvent, SpeechStoppedEvent
 from speech_to_speech.pipeline.messages import VADAudio
-from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
+from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker, TurnGateAction, TurnPhase
+from speech_to_speech.pipeline.turn_latency import TurnLatencyStore
 from speech_to_speech.VAD.smart_turn import SmartTurnResult
 from speech_to_speech.VAD.vad_handler import VADHandler
+from speech_to_speech.VAD.vad_iterator import VADIterator
+from tests.test_audio_input_notifier import _notifier as _audio_input_notifier
+from tests.test_stt_stale_filter import _handler as _stt_handler
+from tests.test_vad_iterator import _FakeVADModel
+from tests.turns import reopen
+
+ACCEPT, DROP, HOLD = TurnGateAction.ACCEPT, TurnGateAction.DROP, TurnGateAction.HOLD
 
 
-def test_pending_reopen_defers_commit_until_cancelled():
+@pytest.fixture
+def clock(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr("speech_to_speech.pipeline.speculative_turns.time.monotonic", lambda: now[0])
+    return now
+
+
+def test_pending_reopen_holds_output_until_cancelled(clock):
     tracker = SpeculativeTurnTracker()
-    tracker.observe("turn_1", 0)
-    candidate_revision = tracker.begin_reopen_candidate("turn_1", 0)
+    tracker.speech_started(0)
+    tracker.segment_finalized(1000, output_hold_ms=800)
+    assert tracker.speech_candidate_started(1100)
+    clock[0] += 1.0  # Grace expires while VAD is still checking the candidate.
 
-    tracker.commit("turn_1", 0)
-
-    assert candidate_revision == 1
+    assert tracker.gate("turn_1", 0, commit=True).action is HOLD
     assert not tracker.is_committed("turn_1", 0)
 
-    tracker.cancel_reopen_candidate("turn_1", candidate_revision)
-    tracker.commit("turn_1", 0)
+    tracker.speech_candidate_cancelled()
 
+    assert tracker.current_turn() == ("turn_1", 0)
+    assert tracker.phase == TurnPhase.SOFT_ENDED
+    assert tracker.gate("turn_1", 0, commit=True).action is ACCEPT
     assert tracker.is_committed("turn_1", 0)
+    assert tracker.phase == TurnPhase.ANSWERING
 
 
-def test_confirmed_reopen_makes_previous_revision_stale():
+@pytest.mark.parametrize("resume_ms", [1100, 1900, 7999])
+def test_confirmed_reopen_makes_previous_revision_stale(clock, resume_ms):
     tracker = SpeculativeTurnTracker()
-    tracker.observe("turn_1", 0)
+    tracker.speech_started(0)
+    tracker.segment_finalized(1000, output_hold_ms=2000, processing_delay_ms=600)
+    clock[0] += (resume_ms - 1000) / 1000
+
+    # Resume during the processing/output hold, or just before the audio cap.
+    # A candidate admitted before the cap can confirm after its threshold.
+    assert tracker.speech_candidate_started(resume_ms)
+    assert tracker.gate("turn_1", 0, commit=True).action is HOLD
+    assert tracker.speech_started(resume_ms + 192) == ("turn_1", 1, True)
+
+    assert not tracker.is_latest("turn_1", 0)
+    assert tracker.is_latest("turn_1", 1)
+    assert tracker.phase == TurnPhase.LISTENING
+    assert tracker.processing_deadline("turn_1", 1) is None
+
+
+def test_newer_conversation_order_supersedes_uncommitted_turn():
+    tracker = SpeculativeTurnTracker()
+    assert tracker.start_turn() == ("turn_1", 0)
+
+    assert tracker.start_turn() == ("turn_2", 0)
+
+    assert not tracker.is_latest("turn_1", 0)
+    assert tracker.is_latest("turn_2", 0)
+
+
+def test_reopen_revision_does_not_advance_turn_sequence():
+    tracker = SpeculativeTurnTracker()
+    tracker.start_turn()
     candidate_revision = tracker.begin_reopen_candidate("turn_1", 0)
 
     assert tracker.confirm_reopen_candidate("turn_1", 0, candidate_revision)
 
     assert not tracker.is_latest("turn_1", 0)
     assert tracker.is_latest("turn_1", 1)
+    assert tracker.start_turn() == ("turn_2", 0)
 
 
-def test_tracker_prunes_old_turn_revisions():
-    tracker = SpeculativeTurnTracker(max_tracked_turns=2)
-    tracker.observe("turn_1", 0)
-    tracker.commit("turn_1", 0)
-    tracker.observe("turn_2", 0)
-    tracker.observe("turn_3", 0)
-
-    assert list(tracker._latest_revision) == ["turn_2", "turn_3"]
-    assert "turn_1" not in tracker._committed_revision
-
-
-def test_tracker_keeps_pending_reopen_while_pruning():
-    tracker = SpeculativeTurnTracker(max_tracked_turns=1)
-    tracker.observe("turn_1", 0)
-    candidate_revision = tracker.begin_reopen_candidate("turn_1", 0)
-
-    tracker.observe("turn_2", 0)
-
-    assert candidate_revision == 1
-    assert "turn_1" in tracker._latest_revision
-    assert "turn_1" in tracker._pending_reopen
-    assert "turn_2" in tracker._latest_revision
-
-
-def test_pending_reopen_wait_timeout_clears_candidate():
+def test_late_commit_from_superseded_turn_is_rejected():
     tracker = SpeculativeTurnTracker()
-    tracker.observe("turn_1", 0)
-    candidate_revision = tracker.begin_reopen_candidate("turn_1", 0)
+    tracker.start_turn()
+    tracker.start_turn()
 
-    tracker.wait_for_pending_reopen("turn_1", 0, timeout_s=0)
+    assert not tracker.wait_for_gate("turn_1", 0, commit=True)
+    assert not tracker.is_committed("turn_1", 0)
+    assert tracker.is_latest("turn_2", 0)
 
-    assert candidate_revision == 1
-    assert tracker._pending_reopen == {}
 
-
-def test_commit_if_latest_waits_for_pending_reopen_and_drops_confirmed_reopen():
+def test_committed_turn_remains_valid_after_conversation_advances():
     tracker = SpeculativeTurnTracker()
-    tracker.observe("turn_1", 0)
-    candidate_revision = tracker.begin_reopen_candidate("turn_1", 0)
+    tracker.start_turn()
+    tracker.wait_for_gate("turn_1", 0, commit=True)
 
-    assert tracker.confirm_reopen_candidate("turn_1", 0, candidate_revision)
-    assert not tracker.commit_if_latest_after_pending_reopen("turn_1", 0)
+    tracker.start_turn()
+
+    assert tracker.is_latest("turn_1", 0)
+    assert tracker.is_latest("turn_2", 0)
+
+
+def test_closed_committed_turn_becomes_stale_after_conversation_advances():
+    tracker = SpeculativeTurnTracker()
+    tracker.speech_started(0)
+    tracker.segment_finalized(1000)
+    assert tracker.gate("turn_1", 0, commit=True).action is ACCEPT
+    assert tracker.speech_started(1100) == ("turn_2", 0, False)
+    tracker.segment_finalized(2000)
+    assert tracker.is_latest("turn_1", 0)
+
+    tracker.close("turn_1", 0)
+
+    assert not tracker.is_latest("turn_1", 0)
+    assert not tracker.is_committed("turn_1", 0)
+    assert tracker.current_turn() == ("turn_2", 0)
+    assert tracker.phase == TurnPhase.SOFT_ENDED
+    assert tracker.can_reopen(2100)
+
+
+def test_closed_current_turn_accepts_followups_but_cannot_reopen():
+    tracker = SpeculativeTurnTracker()
+    assert tracker.phase is None
+    assert tracker.current_turn() == (None, None)
+    assert tracker.processing_deadline("turn_1", 0) is None
+    assert tracker.speech_started(0) == ("turn_1", 0, False)
+    assert tracker.phase == TurnPhase.LISTENING
+    assert tracker.speech_started(400) == ("turn_1", 0, False)
+    tracker.segment_finalized(1000)
+    assert tracker.phase == TurnPhase.SOFT_ENDED
+    assert tracker.gate("turn_1", 0, commit=True).action is ACCEPT
+    assert tracker.phase == TurnPhase.ANSWERING
+
+    # Neither an accepted nor a closed turn can reopen.
+    assert tracker.begin_reopen_candidate("turn_1", 0) is None
+    assert tracker.current_turn() == ("turn_1", 0)
+    assert tracker.wait_for_gate("turn_1", 1, commit=True) is False
+    assert not tracker.is_committed("turn_1", 1)
+    tracker.close("turn_1", 0)
+    assert tracker.phase == TurnPhase.CLOSED
+    assert tracker.begin_reopen_candidate("turn_1", 0) is None
+    assert tracker.current_turn() == ("turn_1", 0)
+    assert tracker.wait_for_gate("turn_1", 1, commit=True) is False
+    assert not tracker.is_committed("turn_1", 1)
+
+    # A tool follow-up or client response.create still answers this turn.
+    assert tracker.is_latest("turn_1", 0)
+    assert tracker.is_committed("turn_1", 0)
+    assert not tracker.can_reopen(1100)
+    assert tracker.begin_reopen_candidate("turn_1", 0) is None
+    assert tracker.gate("turn_1", 0, commit=True).action is ACCEPT
+    assert tracker.phase == TurnPhase.ANSWERING
+
+    tracker.close("turn_1", 0)
+    assert tracker.speech_started(1100) == ("turn_2", 0, False)
+
+    assert not tracker.is_latest("turn_1", 0)
     assert not tracker.is_committed("turn_1", 0)
 
 
-def test_commit_if_latest_commits_after_pending_reopen_is_cancelled():
+def test_pending_reopen_cannot_resurrect_superseded_turn():
     tracker = SpeculativeTurnTracker()
-    tracker.observe("turn_1", 0)
+    tracker.start_turn()
+    candidate_revision = tracker.begin_reopen_candidate("turn_1", 0)
+
+    tracker.start_turn()
+
+    assert tracker._pending_reopen is None
+    assert not tracker.confirm_reopen_candidate("turn_1", 0, candidate_revision)
+    assert not tracker.is_latest("turn_1", 1)
+
+
+def test_newer_turn_releases_older_reopen_grace_waiter_as_stale():
+    tracker = SpeculativeTurnTracker()
+    tracker.start_turn()
+    tracker.start_reopen_grace("turn_1", 0, grace_s=1.0)
+    result: list[bool] = []
+
+    thread = Thread(target=lambda: result.append(tracker.wait_for_gate("turn_1", 0)))
+    thread.start()
+    time.sleep(0.02)
+
+    tracker.start_turn()
+    thread.join(timeout=0.5)
+
+    assert not thread.is_alive()
+    assert result == [False]
+
+
+def test_reset_restarts_turn_sequence_without_leaking_state():
+    tracker = SpeculativeTurnTracker()
+    tracker.start_turn()
+    tracker.start_turn()
+    tracker.segment_finalized(1000, output_hold_ms=2000, processing_delay_ms=600)
+    assert tracker.speech_candidate_started(1100)
+    assert tracker.processing_deadline("turn_2", 0) is not None
+
+    tracker.reset()
+
+    assert tracker.current_turn() == (None, None)
+    assert tracker.phase is None
+    assert not tracker.has_speech_candidate()
+    assert not tracker.can_reopen(1100)
+    assert tracker.processing_deadline("turn_2", 0) is None
+    assert tracker._pending_reopen is None
+    assert tracker._reopen_grace is None
+    assert tracker.gate("turn_2", 0, commit=True).action is DROP
+    assert tracker.start_turn() == ("turn_1", 0)
+    assert tracker.is_latest("turn_1", 0)
+
+
+def test_starting_new_turn_clears_pending_reopen():
+    tracker = SpeculativeTurnTracker()
+    tracker.start_turn()
+    candidate_revision = tracker.begin_reopen_candidate("turn_1", 0)
+
+    tracker.start_turn()
+
+    assert candidate_revision == 1
+    assert tracker._pending_reopen is None
+    assert tracker.is_latest("turn_2", 0)
+
+
+def test_pending_reopen_hold_expires_without_clearing_candidate(clock):
+    tracker = SpeculativeTurnTracker()
+    tracker.start_turn()
+    candidate_revision = tracker.begin_reopen_candidate("turn_1", 0)
+    assert tracker.gate("turn_1", 0, hold_for_grace=False).action is HOLD
+
+    clock[0] += tracker._PENDING_REOPEN_HOLD_S
+
+    assert tracker.gate("turn_1", 0, hold_for_grace=False).action is ACCEPT
+    assert tracker.has_speech_candidate()
+    assert tracker.confirm_reopen_candidate("turn_1", 0, candidate_revision)
+    assert tracker.gate("turn_1", 0).action is DROP
+
+
+def test_committing_wait_drops_confirmed_reopen():
+    tracker = SpeculativeTurnTracker()
+    tracker.start_turn()
+    candidate_revision = tracker.begin_reopen_candidate("turn_1", 0)
+
+    assert tracker.confirm_reopen_candidate("turn_1", 0, candidate_revision)
+    assert not tracker.wait_for_gate("turn_1", 0, commit=True)
+    assert not tracker.is_committed("turn_1", 0)
+
+
+def test_committing_wait_commits_after_pending_reopen_is_cancelled():
+    tracker = SpeculativeTurnTracker()
+    tracker.start_turn()
     candidate_revision = tracker.begin_reopen_candidate("turn_1", 0)
 
     tracker.cancel_reopen_candidate("turn_1", candidate_revision)
 
-    assert tracker.commit_if_latest_after_pending_reopen("turn_1", 0)
+    assert tracker.wait_for_gate("turn_1", 0, commit=True)
     assert tracker.is_committed("turn_1", 0)
 
 
-def test_try_is_latest_after_pending_reopen_reports_pending_without_blocking():
+def test_gate_holds_for_reopen_grace_without_blocking():
     tracker = SpeculativeTurnTracker()
-    tracker.observe("turn_1", 0)
-    candidate_revision = tracker.begin_reopen_candidate("turn_1", 0)
-
-    assert tracker.has_pending_reopen("turn_1", 0)
-    assert tracker.try_is_latest_after_pending_reopen("turn_1", 0) is None
-    assert tracker.try_commit_if_latest_after_pending_reopen("turn_1", 0) is None
-
-    tracker.cancel_reopen_candidate("turn_1", candidate_revision)
-
-    assert tracker.try_is_latest_after_pending_reopen("turn_1", 0) is True
-    assert tracker.try_commit_if_latest_after_pending_reopen("turn_1", 0) is True
-    assert tracker.is_committed("turn_1", 0)
-
-
-def test_try_is_latest_after_reopen_grace_reports_pending_without_blocking():
-    tracker = SpeculativeTurnTracker()
-    tracker.observe("turn_1", 0)
+    tracker.start_turn()
     tracker.start_reopen_grace("turn_1", 0, grace_s=0.05)
 
-    assert tracker.try_is_latest_after_reopen_grace("turn_1", 0) is None
-    assert tracker.try_commit_if_latest_after_reopen_grace("turn_1", 0) is None
+    assert tracker.gate("turn_1", 0, commit=True).action is HOLD
 
     time.sleep(0.06)
 
-    assert tracker.try_is_latest_after_reopen_grace("turn_1", 0) is True
-    assert tracker.try_commit_if_latest_after_reopen_grace("turn_1", 0) is True
+    assert tracker.gate("turn_1", 0, commit=True).action is ACCEPT
     assert tracker.is_committed("turn_1", 0)
 
 
 def test_reopen_grace_wait_drops_confirmed_reopen():
     tracker = SpeculativeTurnTracker()
-    tracker.observe("turn_1", 0)
+    tracker.start_turn()
     tracker.start_reopen_grace("turn_1", 0, grace_s=0.2)
     result: dict[str, bool] = {}
 
     def wait_for_grace():
-        result["is_latest"] = tracker.is_latest_after_reopen_grace("turn_1", 0)
+        result["is_latest"] = tracker.wait_for_gate("turn_1", 0)
 
     thread = Thread(target=wait_for_grace)
     thread.start()
@@ -149,9 +300,9 @@ def test_reopen_grace_wait_drops_confirmed_reopen():
     assert result == {"is_latest": False}
 
 
-def test_is_latest_after_stability_window_catches_reopen_started_during_wait():
+def test_processing_hold_catches_reopen_started_during_wait():
     tracker = SpeculativeTurnTracker()
-    tracker.observe("turn_1", 0)
+    tracker.start_turn()
 
     def reopen_turn():
         time.sleep(0.02)
@@ -161,19 +312,19 @@ def test_is_latest_after_stability_window_catches_reopen_started_during_wait():
     thread = Thread(target=reopen_turn)
     thread.start()
 
-    assert not tracker.is_latest_after_stability_window("turn_1", 0, settle_s=0.2)
+    assert not tracker.wait_for_gate("turn_1", 0, hold_for_grace=False, hold_until=time.monotonic() + 0.2)
     thread.join(timeout=1.0)
 
 
-def test_is_latest_after_stability_window_survives_cancelled_reopen_candidate():
+def test_processing_hold_survives_cancelled_reopen_candidate():
     tracker = SpeculativeTurnTracker()
-    tracker.observe("turn_1", 0)
+    tracker.start_turn()
     started = Event()
     result: list[bool] = []
 
     def wait_for_stability():
         started.set()
-        result.append(tracker.is_latest_after_stability_window("turn_1", 0, settle_s=0.2))
+        result.append(tracker.wait_for_gate("turn_1", 0, hold_for_grace=False, hold_until=time.monotonic() + 0.2))
 
     thread = Thread(target=wait_for_stability)
     thread.start()
@@ -193,95 +344,115 @@ def test_is_latest_after_stability_window_survives_cancelled_reopen_candidate():
     assert result == [True]
 
 
-def test_commit_after_reset_does_not_resurrect_untracked_turn():
-    tracker = SpeculativeTurnTracker()
-    tracker.observe("turn_1", 0)
-    tracker.reset()
-
-    tracker.commit("turn_1", 0)
-
-    assert tracker._committed_revision == {}
-    assert not tracker.is_committed("turn_1", 0)
-
-
-def test_commit_after_prune_does_not_resurrect_untracked_turn():
-    tracker = SpeculativeTurnTracker(max_tracked_turns=1)
-    tracker.observe("turn_1", 0)
-    tracker.observe("turn_2", 0)
-
-    tracker.commit("turn_1", 0)
-
-    assert list(tracker._latest_revision) == ["turn_2"]
-    assert tracker._committed_revision == {}
-
-
 @pytest.mark.parametrize(
-    "commit_method",
+    "accept",
     [
-        "commit_if_latest_after_pending_reopen",
-        "commit_if_latest_after_reopen_grace",
-        "try_commit_if_latest_after_pending_reopen",
-        "try_commit_if_latest_after_reopen_grace",
+        lambda tracker: tracker.wait_for_gate("turn_1", 0, commit=True),
+        lambda tracker: tracker.gate("turn_1", 0, commit=True).action is ACCEPT,
     ],
 )
-def test_commit_if_latest_variants_keep_untracked_turn_out_of_committed_state(commit_method):
-    """An untracked turn still reports success -- callers treat `False` as "drop this
-    output" -- but it must not be written back into `_committed_revision`."""
+def test_untracked_turn_cannot_be_accepted(accept):
+    """Tagged work cannot succeed after its session cursor was reset."""
     tracker = SpeculativeTurnTracker()
-    tracker.observe("turn_1", 0)
+    assert not tracker.is_latest("turn_1", 0)
+    assert tracker.is_latest(None, None)
+    assert accept(tracker) is False
+    tracker.start_turn()
     tracker.reset()
 
-    assert getattr(tracker, commit_method)("turn_1", 0) is True
-    assert tracker._committed_revision == {}
+    assert accept(tracker) is False
+    assert not tracker.is_committed("turn_1", 0)
 
 
 def test_reused_turn_id_after_reset_is_not_reported_as_committed():
     tracker = SpeculativeTurnTracker()
-    tracker.observe("turn_1", 0)
+    tracker.start_turn()
     tracker.reset()
-    tracker.commit("turn_1", 0)
+    tracker.wait_for_gate("turn_1", 0, commit=True)
 
-    tracker.observe("turn_1", 0)
+    tracker.start_turn()
 
     assert not tracker.is_committed("turn_1", 0)
     assert tracker.begin_reopen_candidate("turn_1", 0) == 1
 
 
+@pytest.mark.parametrize("gap_ms,reopens", [(0, True), (800, True), (6999, True), (7000, True), (7001, False)])
+def test_unanswered_reopen_cap_uses_audio_endpoint(gap_ms, reopens):
+    tracker = SpeculativeTurnTracker()
+    tracker.configure_reopen(7000)
+    tracker.speech_started(0)
+    tracker.segment_finalized(1000)
+
+    result = tracker.speech_started(1000 + gap_ms)
+
+    assert result == (("turn_1", 1, True) if reopens else ("turn_2", 0, False))
+    assert not tracker.is_latest("turn_1", 0)
+    assert tracker.phase == TurnPhase.LISTENING
+
+
+@pytest.mark.parametrize("hold_ms,delay_ms", [(800, 0), (2000, 600)])
+def test_output_hold_and_processing_delay_have_separate_deadlines(clock, hold_ms, delay_ms):
+    tracker = SpeculativeTurnTracker()
+    tracker.speech_started(0)
+    tracker.segment_finalized(1000, output_hold_ms=hold_ms, processing_delay_ms=delay_ms)
+    deadline = 100.0 + delay_ms / 1000
+    assert tracker.processing_deadline("turn_1", 0) == pytest.approx(deadline)
+    assert tracker.gate("turn_1", 0, commit=True).action is HOLD
+
+    clock[0] = 100.0 + hold_ms / 1000 - 0.001
+    assert tracker.processing_deadline("turn_1", 0) == pytest.approx(deadline)
+    assert deadline <= clock[0]
+    assert tracker.gate("turn_1", 0, commit=True).action is HOLD
+
+    clock[0] += 0.002
+    assert tracker.gate("turn_1", 0, commit=True).action is ACCEPT
+    assert tracker.phase == TurnPhase.ANSWERING
+
+
+def test_push_to_talk_pause_expires_output_hold_without_advancing_audio_cap(clock):
+    tracker = SpeculativeTurnTracker()
+    tracker.speech_started(0)
+    tracker.segment_finalized(1000, output_hold_ms=2000, processing_delay_ms=600)
+
+    clock[0] += 100.0
+
+    assert tracker._reopen_grace is not None
+    assert tracker._reopen_grace < clock[0]
+    assert tracker.processing_deadline("turn_1", 0) == pytest.approx(100.6)
+    assert tracker.processing_deadline("turn_1", 0) < clock[0]
+    assert tracker.can_reopen(1100)
+    assert tracker.speech_started(1100) == ("turn_1", 1, True)
+
+
 def test_vad_direct_reopen_path_uses_tracker_candidate_protocol():
     tracker = SpeculativeTurnTracker()
-    tracker.observe("turn_1", 0)
+    tracker.start_turn()
     handler = object.__new__(VADHandler)
     handler.enable_realtime_transcription = True
     handler._speech_started_emitted = False
-    handler._current_turn_id = "turn_1"
-    handler._current_turn_revision = 0
-    handler._last_final_audio_ms = 1000
+    tracker.segment_finalized(1000)
     handler.speculative_reopen_ms = 1200
     handler.unanswered_reopen_ms = 1200
     handler.speculative_turns = tracker
-    handler._pending_reopen_candidate = None
 
     turn_id, revision, reopened = handler._ensure_turn_for_speech_start(1100)
 
     assert (turn_id, revision, reopened) == ("turn_1", 1, True)
     assert not tracker.is_latest("turn_1", 0)
     assert tracker.is_latest("turn_1", 1)
-    assert tracker._pending_reopen == {}
+    assert tracker._pending_reopen is None
 
 
 def test_vad_reopens_speculative_turn_when_live_transcription_disabled():
     tracker = SpeculativeTurnTracker()
-    tracker.observe("turn_1", 0)
+    tracker.start_turn()
     handler = object.__new__(VADHandler)
     handler.enable_realtime_transcription = False
     handler._speech_started_emitted = False
-    handler._current_turn_id = "turn_1"
-    handler._current_turn_revision = 0
-    handler._last_final_audio_ms = 1000
+    tracker.segment_finalized(1000)
     handler.speculative_reopen_ms = 1200
     handler.unanswered_reopen_ms = 1200
     handler.speculative_turns = tracker
-    handler._pending_reopen_candidate = None
 
     turn_id, revision, reopened = handler._ensure_turn_for_speech_start(1100)
 
@@ -292,18 +463,14 @@ def test_vad_reopens_speculative_turn_when_live_transcription_disabled():
 
 def test_vad_starts_new_turn_after_committed_turn_would_have_reopened():
     tracker = SpeculativeTurnTracker()
-    tracker.observe("turn_1", 0)
-    tracker.commit("turn_1", 0)
+    tracker.start_turn()
+    tracker.wait_for_gate("turn_1", 0, commit=True)
     handler = object.__new__(VADHandler)
     handler.enable_realtime_transcription = False
     handler._speech_started_emitted = False
-    handler._current_turn_id = "turn_1"
-    handler._current_turn_revision = 0
-    handler._turn_counter = 1
-    handler._last_final_audio_ms = 1000
+    tracker.segment_finalized(1000)
     handler.speculative_reopen_ms = 1200
     handler.speculative_turns = tracker
-    handler._pending_reopen_candidate = None
 
     turn_id, revision, reopened = handler._ensure_turn_for_speech_start(1100)
 
@@ -335,6 +502,9 @@ class _StaticVADIterator:
         last_utterance_active_speech_samples: int = 0,
     ) -> None:
         self.triggered = triggered
+        self.threshold = 0.5
+        self.min_silence_samples = 0
+        self.speech_pad_samples = 0
         self._vad_output = vad_output
         self.buffer = buffer_chunks or []
         self._speech_chunks = speech_chunks or self.buffer
@@ -366,7 +536,9 @@ def _vad_handler_for_iterator(iterator: _StaticVADIterator) -> VADHandler:
     handler.sample_rate = 16000
     handler.min_silence_ms = 300
     handler.min_speech_ms = 384
+    handler.barge_in_ms = 0
     handler.min_speech_continuation_ms = handler.min_speech_ms
+    handler.response_playing = Event()
     handler.max_speech_ms = float("inf")
     handler.enable_realtime_transcription = False
     handler.realtime_processing_pause = 0.5
@@ -379,6 +551,8 @@ def _vad_handler_for_iterator(iterator: _StaticVADIterator) -> VADHandler:
     handler.smart_turn_max_wait_ms = 2000
     handler.smart_turn_incomplete_delay_ms = 600
     handler.iterator = iterator
+    handler._configured_threshold = iterator.threshold
+    handler._configured_min_silence_samples = iterator.min_silence_samples
     handler.audio_enhancement = False
     handler.last_process_time = 0.0
     handler._total_samples = 0
@@ -388,18 +562,13 @@ def _vad_handler_for_iterator(iterator: _StaticVADIterator) -> VADHandler:
     handler._log_speech_ends = 0
     handler._log_progressive_yields = 0
     handler._speech_started_emitted = False
-    handler._turn_counter = 0
-    handler._current_turn_id = None
-    handler._current_turn_revision = None
     handler._speculative_audio_prefix = None
     handler._speculative_raw_audio_prefix = None
-    handler._last_final_wall_time = None
-    handler._last_final_audio_ms = None
-    handler._pending_reopen_candidate = None
     handler.short_segment_merge_ms = 0
     handler._pending_short_segment = None
     handler.target_speaker_gate = None
     handler._speaker_gate_segment_active = False
+    handler._streaming_pre_speech = bytearray()
     return handler
 
 
@@ -441,15 +610,13 @@ def test_vad_pending_reopen_starts_before_active_speech_threshold():
     )
     handler = _vad_handler_for_iterator(iterator)
     tracker = handler.speculative_turns
-    tracker.observe("turn_1", 0)
-    handler._current_turn_id = "turn_1"
-    handler._current_turn_revision = 0
-    handler._last_final_audio_ms = 0
+    tracker.start_turn()
+    tracker.segment_finalized(0)
 
     assert list(handler.process(_audio_bytes())) == []
 
-    assert tracker.has_pending_reopen("turn_1", 0)
-    tracker.commit("turn_1", 0)
+    assert tracker._pending_reopen is not None
+    assert tracker.gate("turn_1", 0, commit=True).action is HOLD
     assert not tracker.is_committed("turn_1", 0)
     assert handler.text_output_queue.empty()
     assert handler._speech_started_emitted is False
@@ -474,6 +641,116 @@ def test_vad_interruption_emits_after_active_speech_threshold():
     assert handler._speech_started_emitted is True
 
 
+class _RecordingStreamingSTT:
+    def __init__(self) -> None:
+        self.audio: list[bytes] = []
+        self.turns: list[tuple[str | None, int | None]] = []
+        self.commits: list[tuple[str | None, int | None]] = []
+        self.discard_count = 0
+        self.events: list[str] = []
+
+    def append_audio(self, chunk: bytes) -> None:
+        self.audio.append(chunk)
+        self.events.append("append")
+
+    def start_turn(self, turn_id: str | None, turn_revision: int | None) -> None:
+        self.turns.append((turn_id, turn_revision))
+        self.events.append("start")
+
+    def discard_utterance(self) -> None:
+        self.discard_count += 1
+        self.events.append("discard")
+
+    def cancel_session(self) -> None:
+        self.events.append("cancel")
+
+    def commit_boundary(self, turn_id: str | None, turn_revision: int | None) -> None:
+        self.commits.append((turn_id, turn_revision))
+        self.events.append("commit")
+
+
+def test_vad_streams_each_accepted_chunk_and_marks_the_confirmed_turn():
+
+    chunks = [torch.zeros(512) for _ in range(20)]
+    iterator = _StaticVADIterator(
+        triggered=True,
+        vad_output=None,
+        buffer_chunks=chunks,
+        speech_chunks=chunks,
+        active_speech_samples=12 * 512,
+    )
+    handler = _vad_handler_for_iterator(iterator)
+    sink = _RecordingStreamingSTT()
+    handler.streaming_stt_sink = sink
+    chunk = _audio_bytes()
+
+    assert list(handler.process(chunk)) == []
+
+    assert sink.audio == [chunk]
+    assert sink.turns == [("turn_1", 0)]
+
+
+def test_streaming_vad_preserves_held_fragment_gap_without_replaying_padding():
+    probabilities = [0.1] * 10 + [0.9] * 4 + [0.1] * 7 + [0.9] * 8 + [0.1] * 13
+    handler = _vad_handler_for_iterator(
+        VADIterator(_FakeVADModel(probabilities), min_silence_duration_ms=64, speech_pad_ms=50)
+    )
+    handler.short_segment_merge_ms = 384
+    sink = _RecordingStreamingSTT()
+    handler.streaming_stt_sink = sink
+    chunks = [np.full(512, index + 1, dtype=np.int16).tobytes() for index in range(len(probabilities))]
+
+    outputs = [output for chunk in chunks for output in handler.process(chunk)]
+
+    assert len(outputs) == 1
+    assert sink.commits == [("turn_1", 0)]
+    assert sink.discard_count == 0
+    # The 128ms fragment and 256ms continuation form one utterance, retaining
+    # their intervening silence exactly once even though VAD adds a new prefix.
+    assert b"".join(sink.audio) == b"".join(chunks[:10])[-1600:] + b"".join(chunks[10:32])
+    assert handler._pending_short_segment is None
+
+
+def test_streaming_vad_stops_forwarding_when_held_fragment_expires():
+    probabilities = [0.9] * 4 + [0.1] * 30
+    handler = _vad_handler_for_iterator(
+        VADIterator(_FakeVADModel(probabilities), min_silence_duration_ms=64, speech_pad_ms=50)
+    )
+    handler.short_segment_merge_ms = 128
+    sink = _RecordingStreamingSTT()
+    handler.streaming_stt_sink = sink
+    chunks = [np.full(512, index + 1, dtype=np.int16).tobytes() for index in range(len(probabilities))]
+
+    assert [output for chunk in chunks for output in handler.process(chunk)] == []
+
+    assert sink.discard_count == 1
+    assert sink.events[-1] == "discard"
+    assert sink.commits == []
+    # Four speech chunks, three endpointing chunks, and four merge-window
+    # chunks are sent; the remaining idle audio stays out of the provider.
+    assert b"".join(sink.audio) == b"".join(chunks[:11])
+
+
+def test_streaming_vad_clears_padding_between_sessions_and_respects_listening_gate():
+    handler = _vad_handler_for_iterator(VADIterator(_FakeVADModel([0.1] * 3 + [0.9]), speech_pad_ms=50))
+    sink = _RecordingStreamingSTT()
+    handler.streaming_stt_sink = sink
+    for value in range(1, 4):
+        assert list(handler.process(np.full(512, value, dtype=np.int16).tobytes())) == []
+    assert sink.audio == []
+
+    handler.on_session_end()
+    handler.should_listen.clear()
+    assert list(handler.process(b"\x09\x00" * 512)) == []
+    assert sink.audio == []
+    handler.should_listen.set()
+    speech = b"\x04\x00" * 512
+    assert list(handler.process(speech)) == []
+
+    assert sink.events == ["cancel", "append"]
+    assert sink.audio == [speech]
+
+
 def test_vad_discards_final_segment_when_active_speech_is_short():
     final_chunks = [torch.zeros(512) for _ in range(31)]
     iterator = _StaticVADIterator(
@@ -482,11 +759,54 @@ def test_vad_discards_final_segment_when_active_speech_is_short():
         last_utterance_active_speech_samples=11 * 512,
     )
     handler = _vad_handler_for_iterator(iterator)
+    sink = _RecordingStreamingSTT()
+    handler.streaming_stt_sink = sink
 
     outputs = list(handler.process(_audio_bytes()))
 
     assert outputs == []
     assert handler.text_output_queue.empty()
+    assert sink.discard_count == 1
+
+
+def test_vad_queues_streaming_commit_before_emitting_an_accepted_final():
+    handler = _vad_handler_for_iterator(
+        _StaticVADIterator(
+            triggered=False,
+            vad_output=[torch.zeros(512) for _ in range(31)],
+            last_utterance_active_speech_samples=12 * 512,
+        )
+    )
+    sink = _RecordingStreamingSTT()
+    handler.streaming_stt_sink = sink
+
+    outputs = list(handler.process(_audio_bytes()))
+
+    assert len(outputs) == 1
+    assert sink.commits == [(outputs[0].turn_id, outputs[0].turn_revision)]
+    assert sink.events == ["append", "start", "commit"]
+
+
+@pytest.mark.parametrize("speech_started", [False, True])
+def test_vad_discards_streamed_audio_after_a_phantom_trigger(speech_started):
+    handler = _vad_handler_for_iterator(_StaticVADIterator(triggered=False, vad_output=[]))
+    sink = _RecordingStreamingSTT()
+    handler.streaming_stt_sink = sink
+    tracker = handler.speculative_turns
+    if speech_started:
+        assert tracker.speech_started(0) == ("turn_1", 0, False)
+        handler._speech_started_emitted = True
+
+    assert list(handler.process(_audio_bytes())) == []
+
+    assert sink.discard_count == 1
+    if speech_started:
+        assert tracker.phase == TurnPhase.SOFT_ENDED
+        assert not tracker.can_reopen(1000)
+        assert tracker.speech_started(1000) == ("turn_2", 0, False)
+    else:
+        assert tracker.current_turn() == (None, None)
+        assert tracker.phase is None
 
 
 def _drive_final_segment(handler: VADHandler, active_chunks: int = 12, segment_chunks: int = 31) -> list:
@@ -498,34 +818,18 @@ def _drive_final_segment(handler: VADHandler, active_chunks: int = 12, segment_c
     return list(handler.process(_audio_bytes()))
 
 
-def test_vad_complete_smart_turn_selects_shorter_speculative_grace():
+@pytest.mark.parametrize("complete,probability,delay,grace_s", [(True, 0.98, 0.0, 0.8), (False, 0.2, 0.6, 2.0)])
+def test_smart_turn_result_sets_processing_delay_and_reopen_grace(complete, probability, delay, grace_s):
     handler = _vad_handler_for_iterator(_StaticVADIterator(triggered=False, vad_output=None))
-    handler.smart_turn_analyzer = _StaticSmartTurnAnalyzer(
-        SmartTurnResult(complete=True, probability=0.98, inference_ms=12.5)
-    )
-
-    outputs = _drive_final_segment(handler)
-
-    assert len(outputs) == 1
-    assert outputs[0].processing_delay_s == 0.0
-    grace = handler.speculative_turns._reopen_grace["turn_1"]
-    assert grace.revision == 0
-    assert 0.6 < grace.deadline - time.monotonic() <= 0.8
-
-
-def test_vad_incomplete_smart_turn_selects_longer_speculative_grace():
-    handler = _vad_handler_for_iterator(_StaticVADIterator(triggered=False, vad_output=None))
-    analyzer = _StaticSmartTurnAnalyzer(SmartTurnResult(complete=False, probability=0.2, inference_ms=12.5))
+    analyzer = _StaticSmartTurnAnalyzer(SmartTurnResult(complete=complete, probability=probability, inference_ms=12.5))
     handler.smart_turn_analyzer = analyzer
-
-    outputs = _drive_final_segment(handler)
-
-    assert len(outputs) == 1
-    assert outputs[0].processing_delay_s == 0.6
-    grace = handler.speculative_turns._reopen_grace["turn_1"]
-    assert grace.revision == 0
-    assert 1.8 < grace.deadline - time.monotonic() <= 2.0
-    np.testing.assert_array_equal(analyzer.calls[0], outputs[0].audio)
+    (output,) = _drive_final_segment(handler)
+    assert output.processing_delay_s == (0.0 if delay == 0.0 else pytest.approx(delay, abs=0.05))
+    grace = handler.speculative_turns._reopen_grace
+    assert grace is not None
+    assert handler.speculative_turns.current_turn() == ("turn_1", 0)
+    assert grace_s - 0.2 < grace - time.monotonic() <= grace_s
+    np.testing.assert_array_equal(analyzer.calls[0], output.audio)
 
 
 def test_vad_incomplete_smart_turn_commits_after_longer_grace_without_resumed_speech():
@@ -538,9 +842,9 @@ def test_vad_incomplete_smart_turn_commits_after_longer_grace_without_resumed_sp
     outputs = _drive_final_segment(handler)
 
     assert len(outputs) == 1
-    assert handler.speculative_turns.try_commit_if_latest_after_reopen_grace("turn_1", 0) is None
+    assert handler.speculative_turns.gate("turn_1", 0, commit=True).action is HOLD
     time.sleep(0.06)
-    assert handler.speculative_turns.try_commit_if_latest_after_reopen_grace("turn_1", 0) is True
+    assert handler.speculative_turns.gate("turn_1", 0, commit=True).action is ACCEPT
     assert handler.speculative_turns.is_committed("turn_1", 0)
 
 
@@ -609,6 +913,118 @@ def test_vad_max_speech_is_enforced_before_smart_turn():
     assert analyzer.calls == []
 
 
+class _SlowSmartTurnAnalyzer:
+    """Advance the fake monotonic clock as if inference took *inference_s*."""
+
+    def __init__(self, clock: list[float], result: SmartTurnResult | None, inference_s: float = 0.1) -> None:
+        self._clock = clock
+        self._result = result
+        self._inference_s = inference_s
+
+    def predict(self, audio: np.ndarray, *, sample_rate: int) -> SmartTurnResult:
+        self._clock[0] += self._inference_s
+        if self._result is None:
+            raise RuntimeError("Smart Turn inference failed")
+        return self._result
+
+
+def _slow_smart_turn(clock: list[float], status: str) -> _SlowSmartTurnAnalyzer | None:
+    if status == "disabled":
+        return None
+    if status == "failed":
+        return _SlowSmartTurnAnalyzer(clock, None)
+    complete = status == "complete"
+    return _SlowSmartTurnAnalyzer(
+        clock, SmartTurnResult(complete=complete, probability=0.9 if complete else 0.2, inference_ms=100.0)
+    )
+
+
+@pytest.mark.parametrize(
+    "status,grace_s,delay_s",
+    [("complete", 0.8, 0.0), ("incomplete", 2.0, 0.6), ("disabled", 0.8, 0.0), ("failed", 0.8, 0.0)],
+)
+def test_vad_smart_turn_windows_run_from_segment_finalization(clock, status, grace_s, delay_s):
+    handler = _vad_handler_for_iterator(_StaticVADIterator(triggered=False, vad_output=None))
+    handler.smart_turn_analyzer = _slow_smart_turn(clock, status)
+    store = TurnLatencyStore()
+    handler.turn_latency_store = store
+    finalized_at = clock[0]
+
+    outputs = _drive_final_segment(handler)
+
+    assert len(outputs) == 1
+    assert handler._last_smart_turn_status == status
+    tracker = handler.speculative_turns
+    assert tracker.processing_deadline("turn_1", 0) == pytest.approx(finalized_at + delay_s)
+    # The emitted delay counts from message creation, after Smart Turn ran.
+    assert outputs[0].processing_delay_s == pytest.approx(max(0.0, finalized_at + delay_s - clock[0]))
+    pending = store.pending_for_turn("turn_1", 0)
+    assert pending is not None
+    assert pending.smart_turn_status == status
+    if status != "disabled":
+        assert pending.smart_turn_grace_s == grace_s
+        assert pending.smart_turn_processing_delay_s == delay_s
+
+    clock[0] = finalized_at + grace_s - 0.001
+    assert tracker.gate("turn_1", 0, commit=True).action is HOLD
+    clock[0] = finalized_at + grace_s
+    assert tracker.gate("turn_1", 0, commit=True).action is ACCEPT
+
+
+def _advance_tracker_clock(tracker: SpeculativeTurnTracker, clock: list[float], now: float) -> None:
+    with tracker._condition:
+        clock[0] = now
+        tracker._condition.notify_all()
+
+
+def test_final_stt_and_audio_input_delay_end_600ms_after_finalization(clock, monkeypatch):
+    for module in ("speech_to_speech.STT.base_stt_handler", "speech_to_speech.LLM.audio_input_notifier"):
+        monkeypatch.setattr(f"{module}.monotonic", lambda: clock[0])
+        monkeypatch.setattr(f"{module}.perf_counter", lambda: clock[0])
+    handler = _vad_handler_for_iterator(_StaticVADIterator(triggered=False, vad_output=None))
+    handler.smart_turn_analyzer = _slow_smart_turn(clock, "incomplete")
+    store = TurnLatencyStore()
+    handler.turn_latency_store = store
+    finalized_at = clock[0]
+
+    [final_audio] = _drive_final_segment(handler)
+    assert clock[0] == pytest.approx(finalized_at + 0.1)
+
+    tracker = handler.speculative_turns
+    stt = _stt_handler(tracker, Queue(), Queue())
+    stt.turn_latency_store = store
+    notifier = _audio_input_notifier(speculative_turns=tracker)
+    notifier.turn_latency_store = store
+    results: dict[str, bool] = {}
+    waiters = [
+        Thread(target=lambda: results.__setitem__("stt", stt.should_process_input(final_audio))),
+        Thread(target=lambda: results.__setitem__("notifier", notifier.should_process_input(final_audio))),
+    ]
+    for waiter in waiters:
+        waiter.start()
+
+    _advance_tracker_clock(tracker, clock, finalized_at + 0.6 - 0.001)
+    for waiter in waiters:
+        waiter.join(timeout=0.05)
+    held_before_deadline = all(waiter.is_alive() for waiter in waiters)
+    _advance_tracker_clock(tracker, clock, finalized_at + 0.6)
+    for waiter in waiters:
+        waiter.join(timeout=1.0)
+    released_at_deadline = not any(waiter.is_alive() for waiter in waiters)
+    # Always release a failed waiter before asserting.
+    tracker.start_turn()
+    for waiter in waiters:
+        waiter.join(timeout=1.0)
+
+    assert held_before_deadline
+    assert released_at_deadline
+    assert results == {"stt": True, "notifier": True}
+    pending = store.pending_for_turn("turn_1", 0)
+    assert pending is not None
+    assert pending.vad_settle_s == pytest.approx(0.5)
+    assert pending.smart_turn_wait_s == pytest.approx(0.5)
+
+
 def _handler_after_soft_ended_turn() -> VADHandler:
     handler = _vad_handler_for_iterator(_StaticVADIterator(triggered=False, vad_output=None))
     outputs = _drive_final_segment(handler, active_chunks=12, segment_chunks=12)
@@ -656,14 +1072,13 @@ def test_continuation_bar_inactive_when_turn_committed():
     handler = _handler_after_soft_ended_turn()
     handler.min_speech_continuation_ms = 192
     tracker = handler.speculative_turns
-    tracker.commit("turn_1", 0)
+    tracker.wait_for_gate("turn_1", 0, commit=True)
 
     outputs = _drive_final_segment(handler, active_chunks=8, segment_chunks=8)
 
     assert outputs == []
     assert handler.text_output_queue.empty()
-    assert handler._current_turn_id == "turn_1"
-    assert handler._current_turn_revision == 0
+    assert handler.speculative_turns.current_turn() == ("turn_1", 0)
     assert tracker.is_committed("turn_1", 0)
 
 
@@ -675,8 +1090,7 @@ def test_entry_bar_unchanged_for_new_speech():
 
     assert outputs == []
     assert handler.text_output_queue.empty()
-    assert handler._current_turn_id is None
-    assert handler._turn_counter == 0
+    assert handler.speculative_turns.current_turn() == (None, None)
 
 
 def test_confirmed_segment_not_discarded_at_finalization():
@@ -707,6 +1121,39 @@ def test_confirmed_segment_not_discarded_at_finalization():
     assert (outputs[0].turn_id, outputs[0].turn_revision) == ("turn_1", 1)
 
 
+def test_barge_in_defaults_to_min_speech_ms_when_unset():
+    handler = _vad_handler_for_iterator(_StaticVADIterator(triggered=False, vad_output=None))
+    handler.min_speech_ms = 800
+    handler.barge_in_ms = 0
+
+    assert handler._active_speech_min_ms(0) == 800
+    handler.response_playing.set()
+    assert handler._active_speech_min_ms(0) == 800
+
+
+def test_barge_in_needs_more_speech_than_a_new_turn():
+    handler = _vad_handler_for_iterator(_StaticVADIterator(triggered=False, vad_output=None))
+    handler.min_speech_ms = 192
+    handler.barge_in_ms = 384
+
+    assert handler._active_speech_min_ms(0) == 192
+    handler.response_playing.set()
+    assert handler._active_speech_min_ms(0) == 384
+
+    # 8 chunks = 256 ms: rejected while the assistant is playing, accepted once silent.
+    assert _drive_final_segment(handler, active_chunks=8, segment_chunks=8) == []
+    handler.response_playing.clear()
+    first = _drive_final_segment(handler, active_chunks=8, segment_chunks=8)
+    assert [(item.turn_id, item.turn_revision) for item in first] == [("turn_1", 0)]
+
+    # Commit the answered turn so the next speech is a genuine barge-in, not a continuation.
+    handler.speculative_turns.gate("turn_1", 0, hold_for_grace=False, commit=True)
+    handler.response_playing.set()
+    assert _drive_final_segment(handler, active_chunks=8, segment_chunks=8) == []
+    barge_in = _drive_final_segment(handler, active_chunks=12, segment_chunks=12)
+    assert [(item.turn_id, item.turn_revision) for item in barge_in] == [("turn_2", 0)]
+
+
 def test_continuation_threshold_clamping():
     assert VADHandler._resolve_min_speech_continuation_ms(384, 0) == 384
     assert VADHandler._resolve_min_speech_continuation_ms(384, 50) == 100
@@ -714,75 +1161,29 @@ def test_continuation_threshold_clamping():
     assert VADHandler._resolve_min_speech_continuation_ms(384, 192) == 192
 
 
-def test_vad_reopens_unanswered_turn_after_grace_window():
+@pytest.mark.parametrize("committed,elapsed_s,reopened", [(False, 3, True), (True, 3, False), (False, 12, False)])
+def test_vad_reopens_only_unanswered_turns_within_the_cap(committed, elapsed_s, reopened):
     handler = _vad_handler_for_iterator(_StaticVADIterator(triggered=False, vad_output=None))
     handler.unanswered_reopen_ms = 8000
     tracker = handler.speculative_turns
+    tracker.configure_reopen(8000)
+    (first,) = _drive_final_segment(handler)
+    assert (first.turn_id, first.turn_revision) == ("turn_1", 0)
+    assert tracker.phase == TurnPhase.SOFT_ENDED
+    _drain_text_events(handler)
 
-    outputs = _drive_final_segment(handler)
-    assert len(outputs) == 1
-    assert (outputs[0].turn_id, outputs[0].turn_revision) == ("turn_1", 0)
-    assert handler._last_final_audio_ms is not None
-    while not handler.text_output_queue.empty():
-        handler.text_output_queue.get_nowait()
-
-    # Advance the audio clock so the resumed speech starts well past
-    # speculative_reopen_ms (800) but within unanswered_reopen_ms (8000).
-    handler._total_samples = 16000 * 3
-
-    outputs = _drive_final_segment(handler)
-
-    assert len(outputs) == 1
-    assert (outputs[0].turn_id, outputs[0].turn_revision) == ("turn_1", 1)
+    if committed:
+        tracker.wait_for_gate("turn_1", 0, commit=True)
+    handler._total_samples = 16000 * elapsed_s
+    (final,) = _drive_final_segment(handler)
+    expected = ("turn_1", 1) if reopened else ("turn_2", 0)
+    assert (final.turn_id, final.turn_revision) == expected
     started = handler.text_output_queue.get_nowait()
     assert isinstance(started, SpeechStartedEvent)
-    assert (started.turn_id, started.turn_revision, started.reopened) == ("turn_1", 1, True)
-    assert not tracker.is_latest("turn_1", 0)
-
-
-def test_vad_does_not_reopen_committed_turn():
-    handler = _vad_handler_for_iterator(_StaticVADIterator(triggered=False, vad_output=None))
-    handler.unanswered_reopen_ms = 8000
-    tracker = handler.speculative_turns
-
-    outputs = _drive_final_segment(handler)
-    assert len(outputs) == 1
-    assert (outputs[0].turn_id, outputs[0].turn_revision) == ("turn_1", 0)
-    while not handler.text_output_queue.empty():
-        handler.text_output_queue.get_nowait()
-
-    tracker.commit("turn_1", 0)
-    handler._total_samples = 16000 * 3
-
-    outputs = _drive_final_segment(handler)
-
-    assert len(outputs) == 1
-    assert (outputs[0].turn_id, outputs[0].turn_revision) == ("turn_2", 0)
-    started = handler.text_output_queue.get_nowait()
-    assert isinstance(started, SpeechStartedEvent)
-    assert started.reopened is False
-
-
-def test_vad_new_turn_after_unanswered_cap():
-    handler = _vad_handler_for_iterator(_StaticVADIterator(triggered=False, vad_output=None))
-    handler.unanswered_reopen_ms = 8000
-
-    outputs = _drive_final_segment(handler)
-    assert len(outputs) == 1
-    assert (outputs[0].turn_id, outputs[0].turn_revision) == ("turn_1", 0)
-    while not handler.text_output_queue.empty():
-        handler.text_output_queue.get_nowait()
-
-    # Advance the audio clock so the resumed speech starts past the cap.
-    handler._total_samples = 16000 * 12
-
-    outputs = _drive_final_segment(handler)
-
-    assert len(outputs) == 1
-    assert (outputs[0].turn_id, outputs[0].turn_revision) == ("turn_2", 0)
-    started = handler.text_output_queue.get_nowait()
-    assert isinstance(started, SpeechStartedEvent)
-    assert started.reopened is False
+    assert (started.turn_id, started.turn_revision) == expected
+    assert started.reopened is reopened
+    if reopened:
+        assert not tracker.is_latest("turn_1", 0)
 
 
 def test_vad_does_not_hold_sub_floor_fragments():
@@ -833,6 +1234,70 @@ def test_vad_stitches_adjacent_short_segments_before_discarding():
     assert started.interrupt_response is False
     assert isinstance(stopped, SpeechStoppedEvent)
     assert handler._pending_short_segment is None
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_vad_keeps_short_segment_when_continuation_crosses_merge_expiry(streaming):
+    handler = _vad_handler_for_iterator(_StaticVADIterator(triggered=False, vad_output=None))
+    sink = _RecordingStreamingSTT()
+    if streaming:
+        handler.streaming_stt_sink = sink
+    handler.short_segment_merge_ms = 400
+    handler._hold_short_segment(np.ones(3200, dtype=np.float32), 200, 0, 200)
+
+    # Speech resumes after a 350ms gap, within the 400ms merge window, and
+    # continues past its expiry. Both fragments are too short individually.
+    for count in range(1, 9):
+        handler._total_samples = (550 + 32 * (count - 1)) * 16
+        chunks = [torch.ones(512) for _ in range(count)]
+        handler.iterator = _StaticVADIterator(
+            triggered=True,
+            vad_output=None,
+            buffer_chunks=chunks,
+            active_speech_samples=count * 512,
+        )
+        assert list(handler.process(_audio_bytes())) == []
+
+    handler.iterator = _StaticVADIterator(
+        triggered=False,
+        vad_output=[torch.ones(512) for _ in range(9)],
+        last_utterance_active_speech_samples=8 * 512,
+    )
+    outputs = list(handler.process(_audio_bytes()))
+
+    assert len(outputs) == 1
+    np.testing.assert_array_equal(
+        outputs[0].audio,
+        np.concatenate([np.ones(3200), np.zeros(5600), np.ones(9 * 512)]),
+    )
+    assert handler._pending_short_segment is None
+    assert sink.discard_count == 0
+    if streaming:
+        assert sink.commits == [("turn_1", 0)]
+
+
+@pytest.mark.parametrize("segment_state", ["silent", "speaking", "final"])
+def test_vad_discards_expired_fragment_before_streaming_new_audio(segment_state):
+    chunks = [torch.zeros(512) for _ in range(4)]
+    handler = _vad_handler_for_iterator(
+        _StaticVADIterator(
+            triggered=segment_state == "speaking",
+            vad_output=chunks if segment_state == "final" else None,
+            buffer_chunks=chunks if segment_state == "speaking" else [],
+            active_speech_samples=4 * 512,
+            last_utterance_active_speech_samples=4 * 512,
+        )
+    )
+    sink = _RecordingStreamingSTT()
+    handler.streaming_stt_sink = sink
+    handler.short_segment_merge_ms = 400
+    handler._hold_short_segment(np.ones(3200, dtype=np.float32), 200, 0, 200)
+    handler._total_samples = 800 * 16
+
+    assert list(handler.process(_audio_bytes())) == []
+
+    assert sink.events[:2] == (["discard"] if segment_state == "silent" else ["discard", "append"])
+    assert sink.discard_count == 1
 
 
 def test_vad_pending_short_segment_contributes_to_early_speech_start():
@@ -973,8 +1438,8 @@ def test_vad_drops_superseded_progressive_audio_from_output_queue():
     handler = object.__new__(VADHandler)
     handler.queue_out = Queue()
     handler.speculative_turns = SpeculativeTurnTracker()
-    handler.speculative_turns.observe("turn_1", 0)
-    handler.speculative_turns.observe("turn_2", 0)
+    handler.speculative_turns.start_turn()
+    handler.speculative_turns.start_turn()
     first_progressive = _vad_audio()
     final_audio = _vad_audio(mode="final")
     second_progressive = _vad_audio()
@@ -987,14 +1452,33 @@ def test_vad_drops_superseded_progressive_audio_from_output_queue():
 
     dropped = handler._drop_superseded_vad_audio(_vad_audio())
 
-    assert dropped == 2
+    assert dropped == 3
     queued_items = list(handler.queue_out.queue)
-    assert queued_items == [final_audio, other_turn_progressive]
+    assert queued_items == [other_turn_progressive]
+
+
+def test_vad_drops_pending_timing_with_superseded_final_audio():
+    handler = object.__new__(VADHandler)
+    handler.queue_out = Queue()
+    handler.speculative_turns = SpeculativeTurnTracker()
+    handler.speculative_turns.start_turn()
+    reopen(handler.speculative_turns)
+    handler.turn_latency_store = TurnLatencyStore()
+    old = handler.turn_latency_store.get_or_create_for_turn("turn_1", 0)
+    old.vad_decision_s = 0.3
+    current = handler.turn_latency_store.get_or_create_for_turn("turn_1", 1)
+    current.vad_decision_s = 0.4
+    handler.queue_out.put(_vad_audio(revision=0, mode="final"))
+
+    assert handler._drop_superseded_vad_audio(_vad_audio(revision=1, mode="final")) == 1
+    assert ("turn_1", 0) not in handler.turn_latency_store._pending_turn
+    assert handler.turn_latency_store._pending_turn[("turn_1", 1)] is current
 
 
 def test_vad_drops_stale_progressive_revisions_from_output_queue():
     tracker = SpeculativeTurnTracker()
-    tracker.observe("turn_1", 1)
+    tracker.start_turn()
+    reopen(tracker)
     handler = object.__new__(VADHandler)
     handler.queue_out = Queue()
     handler.speculative_turns = tracker
@@ -1013,8 +1497,8 @@ def test_vad_final_audio_replaces_queued_progressive_audio_for_same_revision():
     handler = object.__new__(VADHandler)
     handler.queue_out = Queue()
     handler.speculative_turns = SpeculativeTurnTracker()
-    handler.speculative_turns.observe("turn_1", 0)
-    handler.speculative_turns.observe("turn_2", 0)
+    handler.speculative_turns.start_turn()
+    handler.speculative_turns.start_turn()
     progressive_audio = _vad_audio()
     final_audio = _vad_audio(mode="final")
     other_turn_progressive = _vad_audio(turn_id="turn_2")
@@ -1043,3 +1527,57 @@ def test_vad_progressive_processing_pause_is_capped():
     handler.realtime_processing_pause = 0.5
 
     assert handler._progressive_processing_pause(30_000) == 2.0
+
+
+@pytest.mark.parametrize("speech_pad_ms", [0, 30, 500])
+@pytest.mark.parametrize("silent_hops", [0, 1, 3, 20])
+def test_firered_preserves_candidate_audio_through_handler(speech_pad_ms, silent_hops):
+    from speech_to_speech.VAD.firered_vad_iterator import FireRedVadIterator
+    from tests.test_firered_vad_iterator import _FakeFireRedStream, _frame
+
+    frames = (
+        [_frame(is_speech=False, smoothed_prob=0.0) for _ in range(silent_hops)]
+        + [_frame(is_speech=True) for _ in range(7)]
+        + [_frame(is_speech=True, is_speech_start=True)]
+        + [_frame(is_speech=True) for _ in range(35)]
+        + [_frame(is_speech=False, smoothed_prob=0.0, is_speech_end=True)]
+    )
+    iterator = FireRedVadIterator(_FakeFireRedStream(frames), speech_pad_ms=speech_pad_ms)
+    handler = _vad_handler_for_iterator(iterator)
+    sink = _RecordingStreamingSTT()
+    handler.streaming_stt_sink = sink
+    pcm = np.arange(32 * 512, dtype=np.int16)
+    outputs = [out for chunk in pcm.reshape(-1, 512) for out in handler.process(chunk.tobytes())]
+
+    assert len(outputs) == 1
+    assert iterator.last_utterance_active_speech_samples == 43 * 160
+    # The start-confirmation window ends 400 samples after its hop begins.
+    trigger_chunk_start = ((silent_hops + 7) * 160 + 399) // 512 * 512
+    expected_start = min(silent_hops * 160, max(0, trigger_chunk_start - speech_pad_ms * 16))
+    audio = outputs[0].audio
+    streamed = np.frombuffer(b"".join(sink.audio), dtype=np.int16)
+    np.testing.assert_array_equal(streamed, pcm[expected_start : expected_start + len(audio)])
+    np.testing.assert_array_equal(audio, pcm[expected_start : expected_start + len(audio)].astype(np.float32) / 32768)
+
+
+def test_wait_for_gate_consolidates_wait_observer_across_abort_polls():
+    tracker = SpeculativeTurnTracker()
+    store = TurnLatencyStore()
+    observed: list[tuple[str, int, float, float]] = []
+
+    def observe(turn_id: str, revision: int, start_s: float, end_s: float) -> None:
+        observed.append((turn_id, revision, start_s, end_s))
+        store.record_smart_wait(turn_id, revision, start_s, end_s)
+
+    tracker.wait_observer = observe
+    turn_id, rev = tracker.start_turn()
+    latency = store.get_or_create_response("resp_wait", turn_id=turn_id, turn_revision=rev)
+    latency.smart_turn_status = "incomplete"
+    tracker.start_reopen_grace(turn_id, rev, grace_s=0.09)
+
+    assert tracker.wait_for_gate(turn_id, rev, commit=True, should_abort=lambda: False) is True
+
+    # Multiple 20ms _ABORT_POLL_S ticks during a continuous grace wait must emit one span.
+    assert len(observed) == 1
+    assert len(latency._smart_wait_intervals) == 1
+    assert latency.smart_turn_wait_s >= 0.07

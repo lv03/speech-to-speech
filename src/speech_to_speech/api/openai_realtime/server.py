@@ -29,6 +29,8 @@ class RealtimeServer:
         port: int = 8765,
         llm_proxy_config: LLMProxyConfig | None = None,
         audio_api_config: AudioApiConfig | None = None,
+        *,
+        warm_auto_language_detector: bool = False,
     ) -> None:
         if not pool:
             raise ValueError("RealtimeServer requires at least one PipelineUnit in the pool")
@@ -38,6 +40,7 @@ class RealtimeServer:
         self.port = port
         self.llm_proxy_config = llm_proxy_config
         self.audio_api_config = audio_api_config
+        self.warm_auto_language_detector = warm_auto_language_detector
 
     def run(self) -> None:
         """Start the FastAPI/uvicorn server (called from a ThreadManager thread)."""
@@ -46,6 +49,7 @@ class RealtimeServer:
             stop_event=self.stop_event,
             llm_proxy_config=self.llm_proxy_config,
             audio_api_config=self.audio_api_config,
+            warm_auto_language_detector=self.warm_auto_language_detector,
         )
 
         logger.info(

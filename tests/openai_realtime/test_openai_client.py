@@ -37,12 +37,9 @@ from speech_to_speech.api.openai_realtime.audio_client import (
     ToolResult,
     listen_and_play_realtime,
 )
-from speech_to_speech.api.openai_realtime.pipeline_unit import PipelineUnit
-from speech_to_speech.api.openai_realtime.service import RealtimeService
 from speech_to_speech.api.openai_realtime.websocket_router import create_app
 from speech_to_speech.baseHandler import BaseHandler
 from speech_to_speech.LLM.lm_output_processor import LMOutputProcessor
-from speech_to_speech.pipeline.cancel_scope import CancelScope
 from speech_to_speech.pipeline.events import (
     AssistantOutputEvent,
     AssistantToolCallReadyEvent,
@@ -63,6 +60,7 @@ from speech_to_speech.pipeline.messages import (
     TTSInput,
 )
 from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
+from tests.openai_realtime.conftest import make_pipeline_unit
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -83,31 +81,16 @@ class _ServerEnv:
     """Wraps a running uvicorn server + all pipeline queues."""
 
     def __init__(self):
-        self.text_prompt_queue: Queue = Queue()
-        self.should_listen = ThreadingEvent()
-        self.should_listen.set()
-        self.service = RealtimeService(
-            text_prompt_queue=self.text_prompt_queue,
-            should_listen=self.should_listen,
-        )
-        self.input_queue: Queue = Queue()
-        self.output_queue: Queue = Queue()
-        self.text_output_queue: Queue = Queue()
+        self.unit = make_pipeline_unit()
+        self.service = self.unit.service
+        self.text_prompt_queue = self.unit.text_prompt_queue
+        self.should_listen = self.unit.should_listen
+        self.input_queue = self.unit.input_queue
+        self.output_queue = self.unit.output_queue
+        self.text_output_queue = self.unit.text_output_queue
+        self.response_playing = self.unit.response_playing
+        self.cancel_scope = self.unit.cancel_scope
         self.stop_event = ThreadingEvent()
-        self.response_playing = ThreadingEvent()
-        self.cancel_scope = CancelScope()
-        self.unit = PipelineUnit(
-            index=0,
-            service=self.service,
-            cancel_scope=self.cancel_scope,
-            should_listen=self.should_listen,
-            response_playing=self.response_playing,
-            input_queue=self.input_queue,
-            output_queue=self.output_queue,
-            text_output_queue=self.text_output_queue,
-            text_prompt_queue=self.text_prompt_queue,
-            handlers=[],
-        )
         self.app = create_app(pool=[self.unit], stop_event=self.stop_event)
         self.port = _free_port()
         self._server_thread: threading.Thread | None = None
@@ -158,6 +141,12 @@ async def _recv(conn, timeout: float = 3.0):
     return await asyncio.wait_for(conn.recv(), timeout=timeout)
 
 
+async def _recv_type(conn, expected_type):
+    event = await _recv(conn)
+    assert event.type == expected_type
+    return event
+
+
 # Our server uses the openai.types.realtime type strings (e.g.
 # "response.output_audio.done").  The production client code matches on
 # event.type using both GA and legacy names for compatibility.  These
@@ -177,24 +166,9 @@ TRANSCRIPT_DONE = "response.output_audio_transcript.done"
 FUNCTION_CALL_DONE = "response.function_call_arguments.done"
 OUTPUT_ITEM_ADDED = "response.output_item.added"
 OUTPUT_ITEM_DONE = "response.output_item.done"
+CONTENT_PART_ADDED = "response.content_part.added"
+CONTENT_PART_DONE = "response.content_part.done"
 ERROR = "error"
-
-
-# ===================================================================
-# 1. Connection and session.created
-# ===================================================================
-
-
-class TestSDKConnection:
-    @pytest.mark.asyncio
-    async def test_connect_receives_session_created(self, server_env):
-        """SDK connect yields session.created as the first event."""
-        client = server_env.make_client()
-        async with client.realtime.connect(model="test") as conn:
-            event = await _recv(conn)
-            assert event.type == SESSION_CREATED
-            assert event.event_id.startswith("event_")
-            assert event.session is not None
 
 
 # ===================================================================
@@ -208,7 +182,9 @@ class TestSDKSessionUpdate:
         """conn.session.update() applies config server-side."""
         client = server_env.make_client()
         async with client.realtime.connect(model="test") as conn:
-            await _recv(conn)  # session.created
+            event = await _recv_type(conn, SESSION_CREATED)
+            assert event.event_id.startswith("event_")
+            assert event.session is not None
 
             await conn.send(
                 {
@@ -233,9 +209,9 @@ class TestSDKSessionUpdate:
                     },
                 }
             )
-            await asyncio.sleep(0.2)
+            await _recv_type(conn, "session.updated")
 
-            cid = server_env.service.connection_ids[0]
+            cid = list(server_env.service._conns)[0]
             s = server_env.service._state(cid).runtime_config.session
             assert s.audio.output.voice == "alloy"
             assert s.instructions == "You are a helpful robot"
@@ -263,58 +239,60 @@ class TestSDKVoiceTurn:
 
             # -- User speech --
             server_env.text_output_queue.put(SpeechStartedEvent())
-            event = await _recv(conn)
-            assert event.type == SPEECH_STARTED
+            event = await _recv_type(conn, SPEECH_STARTED)
             assert event.audio_start_ms == 0
             item_id = event.item_id
 
             server_env.text_output_queue.put(PartialTranscriptionEvent(delta="hello there"))
             server_env.text_output_queue.put(PartialTranscriptionEvent(delta="hello there friend"))
-            event = await _recv(conn)
-            assert event.type == TRANSCRIPTION_DELTA
+            event = await _recv_type(conn, TRANSCRIPTION_DELTA)
             assert event.delta == "hello"
             assert event.item_id == item_id
 
             server_env.text_output_queue.put(SpeechStoppedEvent(duration_s=1.9))
-            event = await _recv(conn)
-            assert event.type == SPEECH_STOPPED
+            event = await _recv_type(conn, SPEECH_STOPPED)
             assert event.audio_end_ms == 0
             assert event.item_id == item_id
+            committed = await _recv(conn)
+            created = await _recv(conn)
+            assert committed.type == "input_audio_buffer.committed"
+            assert created.type == "conversation.item.created"
+            assert committed.item_id == created.item.id == item_id
+            assert committed.previous_item_id is None
+            assert created.previous_item_id is None
+            assert created.item.content[0].type == "input_audio"
 
             server_env.text_output_queue.put(TranscriptionCompletedEvent(transcript="hello"))
-            event = await _recv(conn)
-            assert event.type == TRANSCRIPTION_COMPLETED
+            event = await _recv_type(conn, TRANSCRIPTION_COMPLETED)
             assert event.transcript == "hello"
             assert event.usage.seconds == 1.9
 
             # -- Server audio response --
             server_env.output_queue.put(_pcm_bytes(256))
-            event = await _recv(conn)
-            assert event.type == RESPONSE_CREATED
+            event = await _recv_type(conn, RESPONSE_CREATED)
             assert event.response.status == "in_progress"
             assert event.response.object == "realtime.response"
             conversation_id = event.response.conversation_id
 
-            event = await _recv(conn)
-            assert event.type == AUDIO_DELTA
+            await _recv_type(conn, OUTPUT_ITEM_ADDED)
+            await _recv_type(conn, CONTENT_PART_ADDED)
+            event = await _recv_type(conn, AUDIO_DELTA)
             decoded = base64.b64decode(event.delta)
             assert len(decoded) == len(_pcm_bytes(256))
 
             server_env.text_output_queue.put(AssistantOutputEvent(text="Hi there!"))
-            event = await _recv(conn)
-            assert event.type == TRANSCRIPT_DELTA
+            event = await _recv_type(conn, TRANSCRIPT_DELTA)
             assert event.delta == "Hi there!"
 
             server_env.output_queue.put(PIPELINE_END)
-            event = await _recv(conn)
-            assert event.type == AUDIO_DONE
+            await _recv_type(conn, AUDIO_DONE)
 
-            event = await _recv(conn)
-            assert event.type == TRANSCRIPT_DONE
+            event = await _recv_type(conn, TRANSCRIPT_DONE)
             assert event.transcript == "Hi there!"
 
-            event = await _recv(conn)
-            assert event.type == RESPONSE_DONE
+            await _recv_type(conn, CONTENT_PART_DONE)
+            await _recv_type(conn, OUTPUT_ITEM_DONE)
+            event = await _recv_type(conn, RESPONSE_DONE)
             assert event.response.status == "completed"
             assert event.response.conversation_id == conversation_id
 
@@ -406,7 +384,7 @@ class TestPackagedAudioClient:
             assert len(first_chunk) == 1024
             first_generation = server_env.cancel_scope.generation
 
-            tracker.observe("turn_1", 0)
+            tracker.start_turn()
             tracker.start_reopen_grace("turn_1", 0, 5.0)
             server_env.text_output_queue.put(SpeechStartedEvent(turn_id="turn_1", turn_revision=0))
             server_env.text_output_queue.put(
@@ -619,13 +597,11 @@ class TestPackagedAudioClient:
         try:
             await wait_until(
                 lambda: (
-                    bool(server_env.service.connection_ids)
-                    and bool(
-                        server_env.service._state(server_env.service.connection_ids[0]).runtime_config.session.tools
-                    )
+                    bool(list(server_env.service._conns))
+                    and bool(server_env.service._state(list(server_env.service._conns)[0]).runtime_config.session.tools)
                 )
             )
-            conn_id = server_env.service.connection_ids[0]
+            conn_id = list(server_env.service._conns)[0]
             chat = server_env.service._state(conn_id).runtime_config.chat
             chat.add_item(
                 RealtimeConversationItemFunctionCall(
@@ -704,7 +680,7 @@ class TestPackagedAudioClient:
                     server_env.unit.session
                     and any(
                         isinstance(item, AssistantToolCallReadyEvent) and item.part.tool.call_id == second_call.call_id
-                        for item in server_env.unit.session._pending_text_output_items
+                        for item in server_env.unit.session.pending_text_output_items
                     )
                 )
             )
@@ -714,13 +690,21 @@ class TestPackagedAudioClient:
             await asyncio.wait_for(follow_up_created.wait(), timeout=2.0)
             assert await asyncio.to_thread(tts_started[1].wait, 1.0)
             await asyncio.wait_for(second_tool_started.wait(), timeout=1.0)
-            await wait_until(lambda: sum(event.type == OUTPUT_ITEM_DONE for event in received_events) == 2)
+            await wait_until(
+                lambda: (
+                    sum(
+                        event.type == OUTPUT_ITEM_DONE and getattr(event.item, "type", None) == "function_call"
+                        for event in received_events
+                    )
+                    == 2
+                )
+            )
 
             event_types = [event.type for event in received_events]
             assert event_types.index(FUNCTION_CALL_DONE) < event_types.index(AUDIO_DONE)
             assert event_types.index(AUDIO_DONE) < event_types.index(RESPONSE_DONE)
-            assert event_types.count(OUTPUT_ITEM_ADDED) == 2
-            assert event_types.count(OUTPUT_ITEM_DONE) == 2
+            assert event_types.count(OUTPUT_ITEM_ADDED) == 4
+            assert event_types.count(OUTPUT_ITEM_DONE) >= 2
             assert event_types.count(FUNCTION_CALL_DONE) == 2
             assert event_types.count(RESPONSE_CREATED) == 2
             assert calls == [("lookup", {"index": 7}), ("lookup", {"index": 8})]
@@ -744,23 +728,29 @@ class TestPackagedAudioClient:
 
 
 class TestSDKBargeIn:
+    @pytest.mark.parametrize("with_stale_text", [False, True])
     @pytest.mark.asyncio
-    async def test_speech_interrupts_active_response(self, server_env):
+    async def test_speech_interrupts_active_response(self, server_env, with_stale_text):
         """User speech during audio streaming cancels with turn_detected."""
         client = server_env.make_client()
         async with client.realtime.connect(model="test") as conn:
             await _recv(conn)  # session.created
 
+            assert not server_env.response_playing.is_set()
+            assert not server_env.cancel_scope.discarding
             server_env.output_queue.put(_pcm_bytes(256))
-            event = await _recv(conn)
-            assert event.type == RESPONSE_CREATED
-            await _recv(conn)  # audio delta
+            await _recv_type(conn, RESPONSE_CREATED)
+            await _recv_type(conn, OUTPUT_ITEM_ADDED)
+            await _recv_type(conn, CONTENT_PART_ADDED)
+            await _recv_type(conn, AUDIO_DELTA)
 
+            assert server_env.response_playing.is_set()
             server_env.text_output_queue.put(SpeechStartedEvent())
 
-            events = []
-            for _ in range(3):
-                events.append(await _recv(conn))
+            if with_stale_text:
+                server_env.text_output_queue.put(AssistantOutputEvent(text="stale response text"))
+
+            events = [await _recv(conn) for _ in range(5)]
 
             types = [e.type for e in events]
             assert AUDIO_DONE in types
@@ -770,36 +760,12 @@ class TestSDKBargeIn:
             done = next(e for e in events if e.type == RESPONSE_DONE)
             assert done.response.status == "cancelled"
             assert done.response.status_details.reason == "turn_detected"
-
-    @pytest.mark.asyncio
-    async def test_stale_assistant_text_flushed_on_interruption(self, server_env):
-        """Stale assistant_text queued during interruption is flushed, not reopened as a new response."""
-        client = server_env.make_client()
-        async with client.realtime.connect(model="test") as conn:
-            await _recv(conn)  # session.created
-
-            server_env.output_queue.put(_pcm_bytes(256))
-            event = await _recv(conn)
-            assert event.type == RESPONSE_CREATED
-            await _recv(conn)  # audio delta
-
-            server_env.text_output_queue.put(SpeechStartedEvent())
-            server_env.text_output_queue.put(AssistantOutputEvent(text="stale response text"))
-
-            events = []
-            for _ in range(3):
-                events.append(await _recv(conn))
-
-            types = [e.type for e in events]
-            assert AUDIO_DONE in types
-            assert RESPONSE_DONE in types
-            assert SPEECH_STARTED in types
-
-            done = next(e for e in events if e.type == RESPONSE_DONE)
-            assert done.response.status == "cancelled"
-
-            with pytest.raises(asyncio.TimeoutError):
-                await asyncio.wait_for(conn.recv(), timeout=0.5)
+            await asyncio.sleep(0.1)
+            assert not server_env.response_playing.is_set()
+            assert server_env.cancel_scope.discarding
+            if with_stale_text:
+                with pytest.raises(asyncio.TimeoutError):
+                    await asyncio.wait_for(conn.recv(), timeout=0.5)
 
 
 # ===================================================================
@@ -816,63 +782,33 @@ class TestSDKPhantomSpeech:
             await _recv(conn)  # session.created
 
             server_env.text_output_queue.put(SpeechStartedEvent())
-            event = await _recv(conn)
-            assert event.type == SPEECH_STARTED
+            event = await _recv_type(conn, SPEECH_STARTED)
 
             server_env.text_output_queue.put(SpeechStoppedEvent())
-            event = await _recv(conn)
-            assert event.type == SPEECH_STOPPED
+            event = await _recv_type(conn, SPEECH_STOPPED)
+            await _recv_type(conn, "input_audio_buffer.committed")
+            await _recv_type(conn, "conversation.item.created")
 
             server_env.text_output_queue.put(SpeechStartedEvent())
-            event = await _recv(conn)
-            assert event.type == SPEECH_STARTED
+            event = await _recv_type(conn, SPEECH_STARTED)
 
             server_env.text_output_queue.put(SpeechStoppedEvent(duration_s=2.0))
-            event = await _recv(conn)
-            assert event.type == SPEECH_STOPPED
+            event = await _recv_type(conn, SPEECH_STOPPED)
+            await _recv_type(conn, "input_audio_buffer.committed")
+            await _recv_type(conn, "conversation.item.created")
 
             server_env.output_queue.put(_pcm_bytes(256))
-            event = await _recv(conn)
-            assert event.type == RESPONSE_CREATED
-            await _recv(conn)  # audio delta
+            event = await _recv_type(conn, RESPONSE_CREATED)
+            await _recv_type(conn, OUTPUT_ITEM_ADDED)
+            await _recv_type(conn, CONTENT_PART_ADDED)
+            await _recv_type(conn, AUDIO_DELTA)
 
             server_env.output_queue.put(AUDIO_RESPONSE_DONE)
-            event = await _recv(conn)
-            assert event.type == AUDIO_DONE
-            event = await _recv(conn)
-            assert event.type == RESPONSE_DONE
+            await _recv_type(conn, AUDIO_DONE)
+            await _recv_type(conn, CONTENT_PART_DONE)
+            await _recv_type(conn, OUTPUT_ITEM_DONE)
+            event = await _recv_type(conn, RESPONSE_DONE)
             assert event.response.status == "completed"
-
-
-class TestSDKInterruptionState:
-    @pytest.mark.asyncio
-    async def test_interruption_resets_pipeline_state(self, server_env):
-        """After interruption, response_playing is cleared and cancel_scope
-        enters discarding mode until __RESPONSE_DONE__ arrives."""
-        client = server_env.make_client()
-        async with client.realtime.connect(model="test") as conn:
-            await _recv(conn)  # session.created
-
-            assert not server_env.response_playing.is_set()
-            assert not server_env.cancel_scope.discarding
-
-            server_env.output_queue.put(_pcm_bytes(256))
-            await _recv(conn)  # response.created
-            await _recv(conn)  # audio delta
-            assert server_env.response_playing.is_set()
-
-            server_env.text_output_queue.put(SpeechStartedEvent())
-            events = []
-            for _ in range(3):
-                events.append(await _recv(conn))
-
-            types = [e.type for e in events]
-            assert SPEECH_STARTED in types
-            assert RESPONSE_DONE in types
-
-            await asyncio.sleep(0.1)
-            assert not server_env.response_playing.is_set()
-            assert server_env.cancel_scope.discarding
 
 
 # ===================================================================
@@ -903,33 +839,33 @@ class TestSDKToolCalling:
             )
             server_env.output_queue.put(AUDIO_RESPONSE_DONE)
 
-            event = await _recv(conn)
-            assert event.type == RESPONSE_CREATED
+            await _recv_type(conn, RESPONSE_CREATED)
 
-            event = await _recv(conn)
-            assert event.type == TRANSCRIPT_DELTA
+            event = await _recv_type(conn, OUTPUT_ITEM_ADDED)
+            assert event.item.type == "message"
+            await _recv_type(conn, CONTENT_PART_ADDED)
+            event = await _recv_type(conn, TRANSCRIPT_DELTA)
             assert event.delta == "Checking weather"
 
-            event = await _recv(conn)
-            assert event.type == OUTPUT_ITEM_ADDED
+            # The ordered tool call closes the message item before its own item begins.
+            await _recv_type(conn, TRANSCRIPT_DONE)
+            await _recv_type(conn, CONTENT_PART_DONE)
+            event = await _recv_type(conn, OUTPUT_ITEM_DONE)
+            assert event.item.type == "message"
+
+            event = await _recv_type(conn, OUTPUT_ITEM_ADDED)
             assert event.item.call_id == "call_xyz"
 
-            event = await _recv(conn)
-            assert event.type == FUNCTION_CALL_DONE
+            event = await _recv_type(conn, FUNCTION_CALL_DONE)
             assert event.name == "get_weather"
             assert event.call_id == "call_xyz"
             assert json.loads(event.arguments) == {"city": "Tokyo"}
 
-            event = await _recv(conn)
-            assert event.type == OUTPUT_ITEM_DONE
+            event = await _recv_type(conn, OUTPUT_ITEM_DONE)
             assert event.item.call_id == "call_xyz"
             assert event.item.status == "completed"
 
-            event = await _recv(conn)
-            assert event.type == TRANSCRIPT_DONE
-
-            event = await _recv(conn)
-            assert event.type == RESPONSE_DONE
+            await _recv_type(conn, RESPONSE_DONE)
 
     @pytest.mark.asyncio
     async def test_multiple_tool_calls_output_index(self, server_env):
@@ -976,31 +912,6 @@ class TestSDKToolCalling:
 
 class TestSDKTextInput:
     @pytest.mark.asyncio
-    async def test_send_conversation_item_create(self, server_env):
-        """Sending conversation.item.create produces an item.created event."""
-        client = server_env.make_client()
-        async with client.realtime.connect(model="test") as conn:
-            await _recv(conn)
-
-            await conn.send(
-                {
-                    "type": "conversation.item.create",
-                    "item": {
-                        "id": "msg_sdk_1",
-                        "type": "message",
-                        "role": "user",
-                        "content": [{"type": "input_text", "text": "Hello from SDK"}],
-                    },
-                }
-            )
-
-            event = await _recv(conn)
-            assert event.type == ITEM_CREATED
-            assert event.item.role == "user"
-            assert event.item.content[0].text == "Hello from SDK"
-            assert event.previous_item_id is None
-
-    @pytest.mark.asyncio
     async def test_text_input_previous_item_id_chain(self, server_env):
         """Sequential text items chain via previous_item_id."""
         client = server_env.make_client()
@@ -1018,7 +929,9 @@ class TestSDKTextInput:
                     },
                 }
             )
-            e1 = await _recv(conn)
+            e1 = await _recv_type(conn, ITEM_CREATED)
+            assert e1.item.role == "user"
+            assert e1.item.content[0].text == "first"
             assert e1.previous_item_id is None
 
             await conn.send(
@@ -1050,8 +963,7 @@ class TestSDKErrorHandling:
             await _recv(conn)
 
             await conn.send({"type": "bogus.nonexistent", "event_id": "client_bogus_1"})
-            event = await _recv(conn)
-            assert event.type == ERROR
+            event = await _recv_type(conn, ERROR)
             assert event.error is not None
             assert event.error.event_id == "client_bogus_1"
 
@@ -1064,11 +976,12 @@ class TestSDKErrorHandling:
 
             server_env.output_queue.put(_pcm_bytes(256))
             await _recv(conn)  # response.created
-            await _recv(conn)  # audio delta
+            await _recv_type(conn, OUTPUT_ITEM_ADDED)
+            await _recv_type(conn, CONTENT_PART_ADDED)
+            await _recv_type(conn, AUDIO_DELTA)
 
             await conn.send({"type": "response.create", "event_id": "client_create_1"})
-            event = await _recv(conn)
-            assert event.type == ERROR
+            event = await _recv_type(conn, ERROR)
             assert event.error.type == "conversation_already_has_active_response"
             assert event.error.event_id == "client_create_1"
             assert event.event_id != "client_create_1"
@@ -1089,15 +1002,18 @@ class TestSDKResponseCancel:
 
             server_env.output_queue.put(_pcm_bytes(256))
             await _recv(conn)  # response.created
-            await _recv(conn)  # audio delta
+            await _recv_type(conn, OUTPUT_ITEM_ADDED)
+            await _recv_type(conn, CONTENT_PART_ADDED)
+            await _recv_type(conn, AUDIO_DELTA)
 
             await conn.send({"type": "response.cancel"})
 
-            event = await _recv(conn)
-            assert event.type == AUDIO_DONE
+            await _recv_type(conn, AUDIO_DONE)
 
-            event = await _recv(conn)
-            assert event.type == RESPONSE_DONE
+            await _recv_type(conn, CONTENT_PART_DONE)
+            event = await _recv_type(conn, OUTPUT_ITEM_DONE)
+            assert event.item.status == "incomplete"
+            event = await _recv_type(conn, RESPONSE_DONE)
             assert event.response.status == "cancelled"
             assert event.response.status_details.reason == "client_cancelled"
 
@@ -1120,20 +1036,23 @@ class TestSDKMultiTurn:
             await _recv(conn)
 
             server_env.text_output_queue.put(SpeechStoppedEvent())
-            await _recv(conn)
+            await _recv_type(conn, SPEECH_STOPPED)
+            await _recv_type(conn, "input_audio_buffer.committed")
+            await _recv_type(conn, "conversation.item.created")
 
             server_env.text_output_queue.put(TranscriptionCompletedEvent(transcript="hi"))
             await _recv(conn)
 
             server_env.output_queue.put(_pcm_bytes(128))
-            t1_created = await _recv(conn)
-            assert t1_created.type == RESPONSE_CREATED
-            await _recv(conn)  # audio delta
+            await _recv_type(conn, RESPONSE_CREATED)
+            await _recv_type(conn, OUTPUT_ITEM_ADDED)
+            await _recv_type(conn, CONTENT_PART_ADDED)
+            await _recv_type(conn, AUDIO_DELTA)
 
             # Barge-in
             server_env.text_output_queue.put(SpeechStartedEvent())
             events = []
-            for _ in range(3):
+            for _ in range(5):
                 events.append(await _recv(conn))
 
             t1_done = next(e for e in events if e.type == RESPONSE_DONE)
@@ -1144,19 +1063,23 @@ class TestSDKMultiTurn:
 
             # Turn 2
             server_env.text_output_queue.put(SpeechStoppedEvent())
-            await _recv(conn)
+            await _recv_type(conn, SPEECH_STOPPED)
+            await _recv_type(conn, "input_audio_buffer.committed")
+            await _recv_type(conn, "conversation.item.created")
 
             server_env.text_output_queue.put(TranscriptionCompletedEvent(transcript="bye"))
             await _recv(conn)
 
             server_env.output_queue.put(_pcm_bytes(128))
-            t2_created = await _recv(conn)
-            assert t2_created.type == RESPONSE_CREATED
-            await _recv(conn)  # audio delta
+            await _recv_type(conn, RESPONSE_CREATED)
+            await _recv_type(conn, OUTPUT_ITEM_ADDED)
+            await _recv_type(conn, CONTENT_PART_ADDED)
+            await _recv_type(conn, AUDIO_DELTA)
 
             server_env.output_queue.put(PIPELINE_END)
             await _recv(conn)  # audio done
-            t2_done = await _recv(conn)
-            assert t2_done.type == RESPONSE_DONE
+            await _recv_type(conn, CONTENT_PART_DONE)
+            await _recv_type(conn, OUTPUT_ITEM_DONE)
+            t2_done = await _recv_type(conn, RESPONSE_DONE)
 
             assert t1_done.response.conversation_id == t2_done.response.conversation_id

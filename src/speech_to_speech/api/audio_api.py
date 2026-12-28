@@ -465,7 +465,11 @@ def mount_audio_api(app: FastAPI, config: AudioApiConfig | None) -> None:
         hotwords: str | None = Form(None),
     ):
         if model not in _STT_MODEL_NAMES:
-            return _error_response(400, f"Unsupported model {model!r}; choose one of: {', '.join(_STT_MODEL_NAMES)}.", "invalid_request_error")
+            return _error_response(
+                400,
+                f"Unsupported model {model!r}; choose one of: {', '.join(_STT_MODEL_NAMES)}.",
+                "invalid_request_error",
+            )
 
         try:
             audio = await asyncio.to_thread(_decode_audio, await file.read())
@@ -486,7 +490,9 @@ def mount_audio_api(app: FastAPI, config: AudioApiConfig | None) -> None:
     @app.post("/v1/audio/speech")
     async def speech(request: _SpeechRequest):
         if request.model != "qwen3":
-            return _error_response(400, f"Unsupported model {request.model!r}; only 'qwen3' is served.", "invalid_request_error")
+            return _error_response(
+                400, f"Unsupported model {request.model!r}; only 'qwen3' is served.", "invalid_request_error"
+            )
         if not request.input.strip():
             return _error_response(400, "The 'input' field must be a non-empty string.", "invalid_request_error")
 
@@ -518,7 +524,10 @@ def mount_audio_api(app: FastAPI, config: AudioApiConfig | None) -> None:
 
         if model not in _STREAM_MODEL_NAMES:
             await ws.send_json(
-                {"type": "error", "message": f"Unsupported model {model!r}; choose one of: {', '.join(_STREAM_MODEL_NAMES)}."}
+                {
+                    "type": "error",
+                    "message": f"Unsupported model {model!r}; choose one of: {', '.join(_STREAM_MODEL_NAMES)}.",
+                }
             )
             await ws.close(code=1008)
             return
@@ -529,7 +538,10 @@ def mount_audio_api(app: FastAPI, config: AudioApiConfig | None) -> None:
             final_model = ws.query_params.get("final_model") or "fun-asr-nano"
             if final_model not in _STT_MODEL_NAMES:
                 await ws.send_json(
-                    {"type": "error", "message": f"Unsupported final_model {final_model!r}; choose one of: {', '.join(_STT_MODEL_NAMES)}."}
+                    {
+                        "type": "error",
+                        "message": f"Unsupported final_model {final_model!r}; choose one of: {', '.join(_STT_MODEL_NAMES)}.",
+                    }
                 )
                 await ws.close(code=1008)
                 return
@@ -549,7 +561,9 @@ def mount_audio_api(app: FastAPI, config: AudioApiConfig | None) -> None:
             def finalize(audio_f32: np.ndarray) -> str:
                 return _transcribe(final_worker, final_model, audio_f32, hotwords, language)
 
-            session: _StreamingTranscriber | _ChunkStreamingTranscriber = _ChunkStreamingTranscriber(generate_chunk, finalize)
+            session: _StreamingTranscriber | _ChunkStreamingTranscriber = _ChunkStreamingTranscriber(
+                generate_chunk, finalize
+            )
         else:
             worker = stt_worker(model)
 

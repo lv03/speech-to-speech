@@ -23,16 +23,14 @@ from typing import Any, Iterator, Optional, cast
 import numpy as np
 import torch
 from openai.types.realtime.realtime_response_create_params import RealtimeResponseCreateParams
-from rich.console import Console
 
 from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
-from speech_to_speech.baseHandler import BaseHandler
+from speech_to_speech.api.openai_realtime.utils import StreamingPcm16Resampler
 from speech_to_speech.pipeline.cancel_scope import CancelScope
 from speech_to_speech.pipeline.control import SESSION_END, is_control_message
 from speech_to_speech.pipeline.events import AssistantOutputEvent
-from speech_to_speech.pipeline.handler_types import TTSIn, TTSOut
+from speech_to_speech.pipeline.handler_types import TTSOut
 from speech_to_speech.pipeline.messages import (
-    AUDIO_RESPONSE_DONE,
     PIPELINE_END,
     AssistantTextPart,
     EndOfResponse,
@@ -40,11 +38,14 @@ from speech_to_speech.pipeline.messages import (
 )
 from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
 from speech_to_speech.pipeline.transcript_logging import log_exception
-from speech_to_speech.utils.mlx_lock import MLXLockContext
+from speech_to_speech.pipeline.turn_latency import TTSResponseTimer, bind_active_turn_latency_tracker
+from speech_to_speech.TTS.base_tts_handler import BaseTTSHandler
+from speech_to_speech.TTS.pcm_blocks import PCMBlockBuffer
+from speech_to_speech.utils.mlx_lock import MLXLockContext, hand_over_mlx_lock
 from speech_to_speech.utils.model_registry import canonical_device, get_shared_model
+from speech_to_speech.utils.utils import resolve_device
 
 logger = logging.getLogger(__name__)
-console = Console()
 
 DEFAULT_MODEL = "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
 DEFAULT_MLX_MODEL = "mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-4bit"
@@ -52,21 +53,9 @@ DEFAULT_REF_TEXT = "I'm confused why some people have super short timelines, yet
 DEFAULT_FASTER_STREAMING_CHUNK_SIZE = 8
 DEFAULT_MLX_STREAMING_CHUNK_SIZE = 4
 DEFAULT_QWEN3_TTS_MAX_NEW_TOKENS = 1536
-#: 短句的兜底预算（codec token）。**旧值是 360（= 28.8 秒）**，它是 2026-09-13 那次
-#: "回答完了还有 20 秒死寂"的放大器：模型偶尔漏掉结束标记时会一直解码到预算用光，多出来的
-#: 全是听不见的填充。实测 33 字的回复生成出 28.75 秒音频，用户只听到回复本身。
-#: 90 token ≈ 7.2 秒，仍高于任何短句的真实语速（中文实测 ~4.3 字/秒 → 7.2 秒 ≈ 31 字），
-#: 但把一次漏标的代价从 21 秒压到几秒。长句不受影响（估计值本来就高于这个下限）。
 MIN_QWEN3_TTS_UTTERANCE_TOKENS = 90
-#: 看门狗：生成时长超过"估计 × 1.6 + 1.5 秒"就停掉这一次合成。
-#: 正常合成的音频总是低于估计值（实测比值 0.71–1.34），所以 1.6 倍不会误杀；一旦模型跑飞
-#: 就立刻止损并留下一条可诊断的 warning，而不是等预算用光。
 QWEN3_TTS_WATCHDOG_FACTOR = 1.6
 QWEN3_TTS_WATCHDOG_SLACK_S = 1.5
-#: "模型没吐结束标记、一直解码到预算上限"的判据：音频达到预算的 95% 以上。
-#: 2026-09-13 实测：三次命中上限的合成都落在 99.8–99.9%（6.03s→watchdog 截断、17.56/17.60、
-#: 41.23/41.28），而正常停下来的合成只用到预算的 38–79%。历史上那 5 次 28.75s 也都是
-#: 28.75/28.80 = 99.8%。这条判据比"音频/估计"更可靠（正常合成也会到 1.35–1.39 倍）。
 QWEN3_TTS_BUDGET_EXHAUSTED_FRACTION = 0.95
 VALID_MLX_QUANTIZATION_SUFFIXES = ("bf16", "4bit", "6bit", "8bit")
 VALID_GGML_QUANTIZATIONS = ("BF16", "Q8_0", "Q4_K_M", "F32")
@@ -107,7 +96,18 @@ QWEN3_LANGUAGE_ALIASES = {
 }
 
 
-class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
+def _handing_over_mlx_lock(generation: Iterator[Any]) -> Iterator[Any]:
+    """Between generation steps, let a waiting final transcription take the MLX lock.
+
+    Each item has been consumed (converted to samples) before the next step
+    starts, so no MLX work of this utterance is in flight at the hand-over.
+    """
+    for item in generation:
+        yield item
+        hand_over_mlx_lock("Qwen3TTS")
+
+
+class Qwen3TTSHandler(BaseTTSHandler):
     """
     Handles Text-to-Speech using Qwen3-TTS.
 
@@ -152,16 +152,17 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
         gen_kwargs: dict[str, Any] | None = None,
         cancel_scope: CancelScope | None = None,
         speculative_turns: SpeculativeTurnTracker | None = None,
+        detect_llm_output_language: bool = False,
     ) -> None:
         self.cancel_scope = cancel_scope
         self.speculative_turns = speculative_turns
         self.should_listen = should_listen
-        self.requested_device = device
         self.ref_audio = ref_audio
         self.ref_spk = self._normalize_optional_path(ref_spk)
         self.ref_rvq = self._normalize_optional_path(ref_rvq)
         self.ref_text = ref_text
         self.language = self._normalize_language(language)
+        self.detect_llm_output_language = detect_llm_output_language
         self.speaker = speaker
         self.instruct = instruct
         self.xvec_only = xvec_only
@@ -191,15 +192,9 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
             self.model_name = self._resolve_mlx_model_name(model_name)
             logger.info(f"Loading Qwen3-TTS model: {self.model_name} via mlx-audio on Apple Silicon")
             if self.non_streaming_mode is True:
-                logger.info(
-                    "Qwen3-TTS mlx non-streaming decode enabled (non_streaming_mode=True): "
-                    "correct but time-to-first-audio equals full synthesis time."
-                )
+                logger.info("Qwen3-TTS mlx non-streaming decode enabled (non_streaming_mode=True)")
             else:
-                logger.info(
-                    "Qwen3-TTS mlx streaming decode enabled (non_streaming_mode=%s).",
-                    self.non_streaming_mode,
-                )
+                logger.info("Qwen3-TTS mlx streaming decode enabled (non_streaming_mode=%s)", self.non_streaming_mode)
             model_quantization = self._model_name_quantization_suffix(self.model_name)
             if model_quantization and model_quantization != "bf16":
                 logger.info(
@@ -208,7 +203,11 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
                 )
             self._setup_mlx(self.model_name)
         else:
-            self.device = device
+            # Only the torch backend places the model itself; qwentts.cpp (GGML) picks its own device.
+            if self.faster_backend == "torch":
+                self.device = resolve_device(device, ("cuda",), "Qwen3-TTS torch backend")
+            else:
+                self.device = device
             self.model_name = model_name
             logger.info(
                 "Loading Qwen3-TTS model: %s via faster-qwen3-tts (%s backend)",
@@ -287,18 +286,10 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
 
     @staticmethod
     def _resolve_local_snapshot(model_id: str) -> Path | None:
-        """Return a complete Hugging Face cache snapshot for *model_id*, if one exists.
-
-        ``mlx_audio.tts.utils.load_model`` resolves a repo id through
-        ``snapshot_download``, which always asks the Hub to resolve the revision even
-        when every file is already cached. On a slow or blocked Hub connection that
-        lookup makes startup wait on network timeouts, so we resolve the local
-        snapshot ourselves and hand mlx-audio a filesystem path instead.
-        """
+        """Return a complete cached Hugging Face snapshot for *model_id*, if present."""
         repo_id = str(model_id).strip()
         if not repo_id or "/" not in repo_id or Path(repo_id).expanduser().exists():
             return None
-
         from huggingface_hub import constants as hf_constants
         from huggingface_hub import try_to_load_from_cache
 
@@ -306,11 +297,9 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
         cached_config = try_to_load_from_cache(repo_id, "config.json")
         if isinstance(cached_config, (str, Path)):
             candidates.append(Path(cached_config).parent)
-
         snapshots_dir = Path(hf_constants.HF_HUB_CACHE) / f"models--{repo_id.replace('/', '--')}" / "snapshots"
         if snapshots_dir.is_dir():
             candidates.extend(path for path in sorted(snapshots_dir.iterdir()) if path.is_dir())
-
         for snapshot_path in candidates:
             if not (snapshot_path / "config.json").is_file():
                 continue
@@ -324,21 +313,6 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
         try:
             from mlx_audio.tts.utils import load_model
         except ImportError as e:
-            message = str(e)
-            if any(
-                dep in message
-                for dep in (
-                    "misaki",
-                    "spacy",
-                    "phonemizer",
-                    "espeakng_loader",
-                )
-            ):
-                raise ImportError(
-                    "Qwen3-TTS on Apple Silicon requires mlx-audio and its TTS dependencies. "
-                    f"Missing dependency: {message}. "
-                    "Install with: pip install mlx-audio misaki spacy phonemizer-fork espeakng-loader"
-                ) from e
             raise ImportError(
                 "mlx-audio is required for Qwen3 TTS on Apple Silicon. Install with: pip install mlx-audio"
             ) from e
@@ -352,7 +326,7 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
             if offline:
                 raise RuntimeError(
                     f"Qwen3-TTS MLX model {model_name!r} is not present in the local Hugging Face cache "
-                    f"(offline mode enabled). Pre-download it first."
+                    "(offline mode enabled). Pre-download it first."
                 )
             source = "local-cache-miss" if cached_snapshot is None else "hub"
             load_source = model_name
@@ -361,12 +335,11 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
         self._shared = get_shared_model(key, lambda: load_model(load_source))
         load_started_at = perf_counter()
         self.model = self._shared.load()
-        load_seconds = perf_counter() - load_started_at
         logger.info("MLX Audio Qwen3-TTS model loaded")
         logger.info(
             "Qwen3-TTS mlx load: source=%s load=%.2fs setup=%.2fs cache=%s",
             source,
-            load_seconds,
+            perf_counter() - load_started_at,
             perf_counter() - setup_started_at,
             f"hit({cached_snapshot})" if cached_snapshot is not None else "miss",
         )
@@ -494,6 +467,20 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
         if not normalized:
             return "auto"
         return QWEN3_LANGUAGE_ALIASES.get(normalized, normalized)
+
+    def _language_for_utterance(self, language_code: str | None, selected_language: str | None = None) -> str:
+        if selected_language not in (None, "auto"):
+            language = self._normalize_language(language_code or selected_language)
+            if language not in QWEN3_LANGUAGE_ALIASES.values():
+                # A detected language Qwen3 cannot speak keeps the session language.
+                language = self._normalize_language(selected_language)
+            return language
+        configured = "auto" if selected_language == "auto" else self.language
+        detect = selected_language == "auto" or getattr(self, "detect_llm_output_language", False)
+        if configured != "auto" or not detect or not language_code:
+            return configured
+        detected = self._normalize_language(language_code)
+        return detected if detected in QWEN3_LANGUAGE_ALIASES.values() else "auto"
 
     def _infer_model_type_from_name(self) -> str:
         gguf_talker_path = getattr(self, "gguf_talker_path", None)
@@ -793,14 +780,6 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
                 "Provide qwen3_tts_ref_audio or qwen3_tts_ref_spk, or use a CustomVoice/VoiceDesign model."
             )
 
-    def _resample_to_pipeline_sr(self, audio: np.ndarray, sr: int) -> np.ndarray:
-        if sr == PIPELINE_SR:
-            return audio
-        from scipy.signal import resample_poly
-
-        gcd = np.gcd(PIPELINE_SR, sr)
-        return resample_poly(audio, up=PIPELINE_SR // gcd, down=sr // gcd)
-
     def _prepare_audio_chunk(self, item: Any) -> tuple[np.ndarray | None, int | None]:
         if isinstance(item, tuple):
             audio_chunk, sr, _timing = item
@@ -818,6 +797,7 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
         self,
         gen: Any,
         label: str,
+        timer: TTSResponseTimer | None = None,
         *,
         note: str = "",
         estimated_seconds: float | None = None,
@@ -825,26 +805,20 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
         budget_tokens: int | None = None,
         budget_seconds: float | None = None,
     ) -> Iterator[bytes | np.ndarray]:
-        """Common streaming loop: log TTFA and RTF, yield int16 chunks.
-
-        ``watchdog_seconds`` 是"这次合成跑飞了"的上限。正常合成的音频时长总是低于估计值
-        （实测比值 0.71–1.34），所以超过"估计 × 1.6 + 1.5 秒"只可能是模型漏掉了结束标记、
-        在往预算上限空转——多出来的全是听不见的填充。这时停掉这一次合成并留一条 warning：
-        2026-09-13 实测 33 字的回复生成了 28.75 秒音频，用户只听到回答本身，剩下的时间
-        里 MLX 锁和播放通道一直被占着。
-
-        ``budget_seconds`` 用来识别**预算先兜住**的那种跑飞（看门狗阈值高于预算时）：
-        音频用满预算就说明模型同样没吐结束标记，只是被上限截住了。
-        """
+        """Common streaming loop: log TTFA and RTF, yield int16 chunks."""
         cancel_gen = self.cancel_scope.generation if self.cancel_scope else None
         start = perf_counter()
+        if timer is not None:
+            # Measure from here, after any MLX lock wait, so ``tts_ttfa`` matches the logged TTFA.
+            timer.mark_start(start)
         total_samples = 0
         first_chunk = True
         found_speech = False
-        leftover = np.array([], dtype=np.int16)
+        blocks = PCMBlockBuffer(self.blocksize)
+        resampler: StreamingPcm16Resampler | None = None
 
         for item in gen:
-            if cancel_gen is not None and self.cancel_scope is not None and self.cancel_scope.is_stale(cancel_gen):
+            if self._is_stale(cancel_gen):
                 logger.info("TTS generation cancelled (interruption)")
                 return
 
@@ -853,11 +827,17 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
                 continue
 
             if first_chunk:
-                logger.info(f"Qwen3-TTS TTFA: {perf_counter() - start:.2f}s ({label})")
+                ttfa_s = perf_counter() - start
+                logger.info(f"Qwen3-TTS TTFA: {ttfa_s:.2f}s ({label})")
+                if timer is not None:
+                    timer.first_provider_audio()
                 first_chunk = False
 
-            audio_chunk = self._resample_to_pipeline_sr(audio_chunk, sr)
-            audio_chunk = self._to_int16(audio_chunk)
+            # One filter for the whole utterance: resampling each streamed chunk
+            # separately restarts the FIR against zero padding at every chunk edge.
+            if resampler is None:
+                resampler = StreamingPcm16Resampler(sr, PIPELINE_SR)
+            audio_chunk = np.frombuffer(resampler.push(self._to_int16(audio_chunk).tobytes()), dtype=np.int16)
 
             # Trim the initial silent ramp-up, but keep enough preroll to avoid
             # shaving soft initial phonemes at the start of the utterance.
@@ -870,50 +850,59 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
                 audio_chunk = audio_chunk[start_idx:]
                 found_speech = True
 
-            audio_chunk = np.concatenate([leftover, audio_chunk])
+            for block in blocks.push(audio_chunk):
+                if self._is_stale(cancel_gen):
+                    return
+                yield block
+                total_samples += len(block)
+                if watchdog_seconds is not None and total_samples / PIPELINE_SR > watchdog_seconds:
+                    audio_duration = total_samples / PIPELINE_SR
+                    logger.warning(
+                        "Qwen3-TTS watchdog: stopped synthesis at %.2fs (estimated %.2fs%s) — the model "
+                        "never emitted end-of-speech, so the expected tail would be inaudible padding",
+                        audio_duration,
+                        estimated_seconds if estimated_seconds is not None else float("nan"),
+                        note,
+                    )
+                    logger.info(
+                        "Qwen3-TTS generated %.2fs audio before watchdog stop (RTF: %.2f, %s%s SUSPECT-no-eos)",
+                        audio_duration,
+                        audio_duration / max(perf_counter() - start, 1e-9),
+                        label,
+                        note,
+                    )
+                    return
 
-            n = (len(audio_chunk) // self.blocksize) * self.blocksize
-            for i in range(0, n, self.blocksize):
-                yield audio_chunk[i : i + self.blocksize]
-                total_samples += self.blocksize
-            leftover = audio_chunk[n:]
-
-            if watchdog_seconds is not None and total_samples / PIPELINE_SR > watchdog_seconds:
-                logger.warning(
-                    "Qwen3-TTS watchdog: stopped this synthesis at %.2fs "
-                    "(estimated %.2fs%s) — the model never emitted end-of-speech, so the rest "
-                    "would have been inaudible padding",
-                    total_samples / PIPELINE_SR,
-                    estimated_seconds if estimated_seconds is not None else float("nan"),
-                    note,
-                )
-                break
-
-        if len(leftover) > 0:
-            chunk = np.pad(leftover, (0, self.blocksize - len(leftover)))
-            yield chunk
-            total_samples += len(leftover)
+        if self._is_stale(cancel_gen):
+            return
+        if resampler is not None and found_speech:
+            tail = np.frombuffer(resampler.flush(), dtype=np.int16)
+            for block in blocks.push(tail):
+                if self._is_stale(cancel_gen):
+                    return
+                yield block
+                total_samples += len(block)
+        for block in blocks.flush():
+            if self._is_stale(cancel_gen):
+                return
+            yield block
+            total_samples += len(block)
 
         generation_time = perf_counter() - start
         audio_duration = total_samples / PIPELINE_SR
         rtf = audio_duration / generation_time if generation_time > 0 else 0
-        # 判据一（可靠）：用满预算 —— 模型没吐结束标记，被上限截住了。实测命中的合成落在
-        # 预算的 99.8–99.9%，而正常停下来的只用到 38–79%；历史上那 5 次 28.75s 也全是
-        # 28.75/28.80。这比"音频/估计"可靠得多（正常合成也会到 1.35–1.39 倍）。
         exhausted = (
             budget_seconds is not None
             and budget_seconds > 0
             and audio_duration >= budget_seconds * QWEN3_TTS_BUDGET_EXHAUSTED_FRACTION
         )
-        # 判据二（兜底）：看门狗没触发但音频明显超出估计，说明同样没停下来。
         suspect_ratio = (
             estimated_seconds is not None and estimated_seconds > 0 and audio_duration > estimated_seconds * 2.0
         )
         if exhausted:
             logger.warning(
-                "Qwen3-TTS hit the token budget (%s tok = %.2fs) after %.2fs of audio for an "
-                "estimated %.2fs%s — the model never emitted end-of-speech, so the tail is "
-                "inaudible padding and the reply was cut at the cap",
+                "Qwen3-TTS hit the token budget (%s tok = %.2fs) after %.2fs for an estimated %.2fs%s — "
+                "the model never emitted end-of-speech, so the tail is inaudible padding",
                 budget_tokens,
                 budget_seconds,
                 audio_duration,
@@ -922,8 +911,7 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
             )
         elif suspect_ratio:
             logger.warning(
-                "Qwen3-TTS produced %.2fs of audio for an estimated %.2fs%s — the model most "
-                "likely never emitted end-of-speech, so the tail is inaudible padding",
+                "Qwen3-TTS produced %.2fs of audio for an estimated %.2fs%s — likely missing end-of-speech",
                 audio_duration,
                 estimated_seconds,
                 note,
@@ -936,11 +924,12 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
 
     def _coalesce_pending_tts_input(self, current_input: TTSInput) -> tuple[str, Optional[str]]:
         """Combine already-queued text chunks before the next TTS synthesis call."""
-        if not hasattr(self.queue_in, "mutex") or not hasattr(self.queue_in, "queue"):
-            return current_input.text, current_input.language_code
+        queue_in = getattr(self, "queue_in", None)
+        if not hasattr(queue_in, "mutex") or not hasattr(queue_in, "queue"):
+            return current_input.text, current_input.tts_language_code
 
         text = current_input.text
-        language_code = current_input.language_code
+        language_code = current_input.tts_language_code
 
         parts = [text.strip()] if text and text.strip() else []
         text_events: list[AssistantOutputEvent] = []
@@ -975,8 +964,8 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
                     break
                 if (
                     language_code is not None
-                    and next_item.language_code is not None
-                    and next_item.language_code != language_code
+                    and next_item.tts_language_code is not None
+                    and next_item.tts_language_code != language_code
                 ):
                     break
 
@@ -984,7 +973,7 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
                 if next_item.text.strip():
                     parts.append(next_item.text.strip())
                 if language_code is None:
-                    language_code = next_item.language_code
+                    language_code = next_item.tts_language_code
 
         # These events preceded the inputs absorbed above. Forward them before
         # synthesis so protocol ordering remains text -> audio while Qwen still
@@ -995,72 +984,60 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
         combined_text = " ".join(parts).strip()
         return combined_text, language_code
 
-    def process(self, tts_input: TTSIn) -> Iterator[TTSOut]:
-        speculative_turns = getattr(self, "speculative_turns", None)
-        if isinstance(tts_input, EndOfResponse):
-            if speculative_turns and not speculative_turns.is_latest_after_reopen_grace(
-                tts_input.turn_id,
-                tts_input.turn_revision,
-            ):
-                if tts_input.response_key is None:
-                    return
-                tts_input.cleanup_only = True
-            yield AUDIO_RESPONSE_DONE
-            return
+    def _assistant_text_for_print(self, tts_input: TTSInput) -> str:
+        spoken = getattr(self, "_spoken_text", None)
+        return spoken if isinstance(spoken, str) else tts_input.text
 
-        if speculative_turns and not speculative_turns.is_latest_after_reopen_grace(
-            tts_input.turn_id,
-            tts_input.turn_revision,
-        ):
-            logger.debug("Dropping stale TTS input for turn=%s rev=%s", tts_input.turn_id, tts_input.turn_revision)
-            return
-        if speculative_turns:
-            speculative_turns.commit(tts_input.turn_id, tts_input.turn_revision)
+    def _on_first_audio_committed(
+        self,
+        tts_input: TTSInput,
+        timer: TTSResponseTimer | None,
+        e2e_s: float | None = None,
+    ) -> None:
+        super()._on_first_audio_committed(tts_input, timer, e2e_s)
+        if timer is not None:
+            self._log_first_audio_latency(tts_input, timer, e2e_s)
 
+    def _synthesize_input(self, tts_input: TTSInput) -> Iterator[TTSOut]:
         runtime_config = tts_input.runtime_config
         response = tts_input.response
 
-        coalesced_text, _language_code = self._coalesce_pending_tts_input(tts_input)
+        coalesced_text, language_code = self._coalesce_pending_tts_input(tts_input)
 
         text = coalesced_text or "Hello."
+        self._spoken_text: str | None = text
 
         model_type = self._model_type()
         self._apply_session_voice_override(model_type, runtime_config, response)
 
-        console.print(f"[green]ASSISTANT: {text}")
+        request_language = self._language_for_utterance(language_code, tts_input.selected_language)
 
+        logger.info("Qwen3-TTS language=%s (input_code=%s)", request_language, language_code)
+        store = getattr(self, "turn_latency_store", None)
+        tracker = store.get_response(tts_input.response_key) if store else None
+        cancel_gen = self.cancel_scope.generation if self.cancel_scope else None
+        timer = self._latency_timer(tts_input, cancel_gen)
         try:
-            if self._has_voice_clone_reference():
-                audio_iter = self._process_voice_clone(text)
-            elif model_type == "custom_voice":
-                audio_iter = self._process_custom_voice(text)
-            elif model_type == "voice_design":
-                audio_iter = self._process_voice_design(text)
-            else:
-                raise ValueError(
-                    "Qwen3-TTS Base model requires a voice-clone reference. "
-                    "Provide qwen3_tts_ref_audio or qwen3_tts_ref_spk, or use a CustomVoice/VoiceDesign model."
-                )
-            first_audio = True
-            for audio_chunk in audio_iter:
-                if first_audio:
-                    self._log_first_audio_latency(tts_input)
-                    first_audio = False
-                yield audio_chunk
+            with bind_active_turn_latency_tracker(tracker):
+                if self._has_voice_clone_reference():
+                    audio_iter = self._process_voice_clone(text, request_language, timer)
+                elif model_type == "custom_voice":
+                    audio_iter = self._process_custom_voice(text, request_language, timer)
+                elif model_type == "voice_design":
+                    audio_iter = self._process_voice_design(text, request_language, timer)
+                else:
+                    raise ValueError(
+                        "Qwen3-TTS Base model requires a voice-clone reference. "
+                        "Provide qwen3_tts_ref_audio or qwen3_tts_ref_spk, or use a CustomVoice/VoiceDesign model."
+                    )
+                yield from audio_iter
         except Exception as exc:
             log_exception(logger, "Error during Qwen3-TTS generation", exc)
+        finally:
+            self._spoken_text = None
 
     def synthesize(self, text: str) -> Iterator[bytes | np.ndarray]:
-        """Synthesize exact text directly, bypassing the pipeline queue and turn tracking.
-
-        The conversational pipeline cannot speak arbitrary text (TTS is driven
-        by the LLM), so the packaged ``local`` command uses this to speak
-        verbatim announcements (e.g. task completions). It reuses the same
-        already-loaded model and the shared MLX lock, so it serializes with
-        conversational TTS instead of loading a second model.
-
-        Yields int16 16 kHz audio chunks, matching the pipeline output rate.
-        """
+        """Synthesize exact text directly, bypassing queues and using the shared model."""
         text = (text or "").strip() or "Hello."
         model_type = self._model_type()
         if self._has_voice_clone_reference():
@@ -1075,12 +1052,20 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
                 "Provide qwen3_tts_ref_audio or qwen3_tts_ref_spk, or use a CustomVoice/VoiceDesign model."
             )
 
-    def _log_first_audio_latency(self, tts_input: TTSInput) -> None:
-        if tts_input.speech_stopped_at_s is None:
+    def _log_first_audio_latency(
+        self,
+        tts_input: TTSInput,
+        timer: TTSResponseTimer,
+        e2e_s: float | None = None,
+    ) -> None:
+        elapsed_s = timer.speech_stop_elapsed_s()
+        if elapsed_s is None or elapsed_s < 0:
             return
-        latency_s = perf_counter() - tts_input.speech_stopped_at_s
-        if latency_s < 0:
-            return
+        latency_s = e2e_s if e2e_s is not None else timer.first_yield(ignore_cancel=True)
+        if latency_s is None:
+            if timer.has_tracker:
+                return
+            latency_s = elapsed_s
         logger.info(
             "Last speech detected to first speech out: %.3fs (turn=%s rev=%s)",
             latency_s,
@@ -1089,19 +1074,9 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
         )
 
     def _mlx_stream_enabled(self) -> bool:
-        """Whether Apple Silicon uses mlx-audio's incremental streaming decode.
-
-        Streaming is the default: it keeps time-to-first-audio low (the first
-        ~0.3s chunk arrives shortly after generation starts) instead of waiting
-        for the whole utterance to synthesize. The announcer that previously
-        contended with the pipeline on MPS is gone, so incremental decode is
-        safe again. Set ``non_streaming_mode=True`` to opt into batch decode
-        (correct, but TTFA becomes the full synthesis time).
-        """
         return getattr(self, "non_streaming_mode", None) is not True
 
     def _faster_non_streaming_mode(self) -> bool | None:
-        """faster-qwen3 historically defaulted non_streaming_mode to True."""
         return True if self.non_streaming_mode is None else self.non_streaming_mode
 
     def _mlx_streaming_interval(self) -> float:
@@ -1119,36 +1094,41 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
         return kwargs
 
     def _inference_lock(self):
-        """Lock guarding the shared model for the (non-MLX) faster backend.
-
-        Returns the shared model's lock when one was registered during setup,
-        otherwise a no-op context (direct construction in tests).
-        """
+        """Serialize inference when the model is shared with the audio API."""
         shared = getattr(self, "_shared", None)
         return shared.lock if shared is not None else nullcontext()
 
     def _stream_mlx_generation(
         self,
+        timer: TTSResponseTimer | None,
         generation_fn: Callable,
         label: str,
         max_tokens: int,
         **generation_kwargs: Any,
     ) -> Iterator[bytes | np.ndarray]:
-        # 诊断/看门狗都用这次要合成的文本，各条 mlx 路径都把它放在 kwargs 里传进来。
         diagnostics = self._generation_diagnostics(generation_kwargs.get("text"), max_tokens)
         with MLXLockContext(handler_name="Qwen3TTS", timeout=10.0) as acquired:
             if not acquired:
                 raise TimeoutError("Timed out waiting for MLX lock")
             yield from self._stream(
-                generation_fn(
-                    **self._mlx_stream_kwargs(max_tokens=max_tokens),
-                    **generation_kwargs,
+                _handing_over_mlx_lock(
+                    generation_fn(
+                        **self._mlx_stream_kwargs(max_tokens=max_tokens),
+                        **generation_kwargs,
+                    ),
                 ),
                 label=label,
+                timer=timer,
                 **diagnostics,
             )
 
-    def _process_voice_clone(self, text: str) -> Iterator[bytes | np.ndarray]:
+    def _process_voice_clone(
+        self,
+        text: str,
+        language: str | None = None,
+        timer: TTSResponseTimer | None = None,
+    ) -> Iterator[bytes | np.ndarray]:
+        language = language or self.language
         utterance_max_new_tokens = self._estimate_max_new_tokens(text)
         if self.backend == "mlx":
             if self.xvec_only:
@@ -1157,13 +1137,14 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
                 logger.info("Qwen3-TTS parity mode is CUDA-specific and is ignored on mlx-audio")
 
             yield from self._stream_mlx_generation(
+                timer,
                 self.model.generate,
                 label="voice_clone_mlx",
                 max_tokens=utterance_max_new_tokens,
                 text=text,
                 ref_audio=self._prepare_mlx_ref_audio(self.ref_audio),
                 ref_text=self.ref_text,
-                lang_code=self.language,
+                lang_code=language,
             )
             return
 
@@ -1171,7 +1152,7 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
             yield from self._stream(
                 self.model.generate_voice_clone_streaming(
                     text=text,
-                    language=self.language,
+                    language=language,
                     ref_audio=self.ref_audio,
                     ref_spk=getattr(self, "ref_spk", None),
                     ref_rvq=getattr(self, "ref_rvq", None),
@@ -1183,10 +1164,17 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
                     non_streaming_mode=self._faster_non_streaming_mode(),
                 ),
                 label="voice_clone_parity" if self.parity_mode else "voice_clone",
+                timer=timer,
                 **self._generation_diagnostics(text, utterance_max_new_tokens),
             )
 
-    def _process_custom_voice(self, text: str) -> Iterator[bytes | np.ndarray]:
+    def _process_custom_voice(
+        self,
+        text: str,
+        language: str | None = None,
+        timer: TTSResponseTimer | None = None,
+    ) -> Iterator[bytes | np.ndarray]:
+        language = language or self.language
         utterance_max_new_tokens = self._estimate_max_new_tokens(text)
         speaker = self._resolve_speaker()
         if not speaker:
@@ -1197,12 +1185,13 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
 
         if self.backend == "mlx":
             yield from self._stream_mlx_generation(
+                timer,
                 self.model.generate_custom_voice,
                 label="custom_voice_mlx",
                 max_tokens=utterance_max_new_tokens,
                 text=text,
                 speaker=speaker,
-                language=self.language,
+                language=language,
                 instruct=self.instruct,
             )
             return
@@ -1212,26 +1201,34 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
                 self.model.generate_custom_voice_streaming(
                     text=text,
                     speaker=speaker,
-                    language=self.language,
+                    language=language,
                     instruct=self.instruct,
                     chunk_size=self.streaming_chunk_size,
                     max_new_tokens=utterance_max_new_tokens,
                     non_streaming_mode=self._faster_non_streaming_mode(),
                 ),
                 label="custom_voice",
+                timer=timer,
                 **self._generation_diagnostics(text, utterance_max_new_tokens),
             )
 
-    def _process_voice_design(self, text: str) -> Iterator[bytes | np.ndarray]:
+    def _process_voice_design(
+        self,
+        text: str,
+        language: str | None = None,
+        timer: TTSResponseTimer | None = None,
+    ) -> Iterator[bytes | np.ndarray]:
+        language = language or self.language
         utterance_max_new_tokens = self._estimate_max_new_tokens(text)
         if self.backend == "mlx":
             yield from self._stream_mlx_generation(
+                timer,
                 self.model.generate_voice_design,
                 label="voice_design_mlx",
                 max_tokens=utterance_max_new_tokens,
                 text=text,
                 instruct=self.instruct,
-                language=self.language,
+                language=language,
             )
             return
 
@@ -1240,12 +1237,13 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
                 self.model.generate_voice_design_streaming(
                     text=text,
                     instruct=self.instruct,
-                    language=self.language,
+                    language=language,
                     chunk_size=self.streaming_chunk_size,
                     max_new_tokens=utterance_max_new_tokens,
                     non_streaming_mode=self._faster_non_streaming_mode(),
                 ),
                 label="voice_design",
+                timer=timer,
                 **self._generation_diagnostics(text, utterance_max_new_tokens),
             )
 

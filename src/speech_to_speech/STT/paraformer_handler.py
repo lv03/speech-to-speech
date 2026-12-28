@@ -3,50 +3,41 @@ from __future__ import annotations
 import json
 import logging
 import re
+from pathlib import Path
+from time import perf_counter
 from typing import Any, Iterator
 
 import numpy as np
 import torch
-from rich.console import Console
 
+from speech_to_speech.pipeline.console import console
 from speech_to_speech.pipeline.handler_types import STTIn, STTOut
 from speech_to_speech.pipeline.messages import PartialTranscription, Transcription
 from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
 from speech_to_speech.utils.model_registry import canonical_device, get_shared_model
 from speech_to_speech.utils.modelscope_cache import find_cached_snapshot
+from speech_to_speech.utils.utils import TORCH_DEVICES, resolve_device
 
 logger = logging.getLogger(__name__)
 
-console = Console()
+_LATIN = r"A-Za-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F"
 
-# SEACO-Paraformer spaces out Chinese characters but keeps non-CJK runs intact.
 _CJK_ONLY_RE = re.compile(r"^[\u4e00-\u9fff]+$")
 
-#: Files a usable paraformer snapshot must contain: ``configuration.json`` names
-#: the weights and config to load, ``config.yaml`` the model class funasr
-#: instantiates, and ``model.pt`` holds the weights themselves.
 PARAFORMER_MODEL_FILES = ("configuration.json", "config.yaml", "model.pt")
 
 
 def _modelscope_repo_id(model_name: str) -> str:
-    """ModelScope repository that a funasr model alias such as ``paraformer-zh`` maps to."""
+    """Return the ModelScope repository for a FunASR model alias."""
     try:
         from funasr.download.name_maps_from_hub import name_maps_ms
-    except ImportError:  # pragma: no cover - only on partial funasr installs
+    except ImportError:  # pragma: no cover - partial funasr installations
         return model_name
     return str(name_maps_ms.get(model_name, model_name))
 
 
 def _cached_model_path(model_name: str) -> dict[str, str]:
-    """funasr kwargs pinning a cached snapshot, so no Hub listing happens.
-
-    funasr resolves a model name through ``modelscope.snapshot_download``, which
-    asks the Hub to list the repository's files even when the snapshot is
-    already on disk. On a blocked ``modelscope.cn`` that spends five connection
-    timeouts before failing to load the model at all, so a cached snapshot is
-    handed over as ``model_path``: funasr then reads ``configuration.json`` from
-    disk and never contacts the Hub.
-    """
+    """Pin a complete cached snapshot so funasr does not list the Hub."""
     repo_id = _modelscope_repo_id(model_name)
     if "/" not in repo_id:
         return {}
@@ -59,18 +50,32 @@ def _cached_model_path(model_name: str) -> dict[str, str]:
 
 
 def _space_each(text: str) -> str:
-    """Normalize a hotword to the SEACO output spacing.
-
-    SEACO-Paraformer emits per-character spaces for Chinese (e.g.
-    ``"皮 酒 病"``), while English/digit runs stay glued (``"kpi"``). The
-    text-level hotword postprocessor matches exact substrings, so both sides
-    must share the same spacing: pure-CJK terms are split per character;
-    anything containing non-CJK characters is returned as-is.
-    """
+    """Match SEACO-Paraformer's per-character spacing for hotword text."""
     cleaned = text.replace(" ", "")
     if not _CJK_ONLY_RE.match(cleaned):
         return cleaned
     return " ".join(cleaned)
+
+
+# FunASR's English SentencePiece checkpoints already return rendered spacing,
+# whereas Chinese checkpoints' timestamp path joins every token with a space
+# ("我 有 3 4 个") while their plain path does not ("我有34个"). For non-English
+# checkpoints, drop token spaces except word boundaries between Latin/digit runs
+# (still collapsing split multi-digit numbers like "3 4" -> "34") and after
+# ASCII sentence punctuation before a Latin letter.
+_ZH_TOKEN_SPACE = re.compile(
+    rf"(?<![{_LATIN}0-9',.;:!?])\s+"
+    rf"|\s+(?![{_LATIN}0-9'])"
+    r"|(?<=\d)\s+(?=\d)"
+    rf"|(?<=[,.;:!?])\s+(?![{_LATIN}])"
+)
+
+
+def _join_tokens(text: str, language: str = "zh") -> str:
+    stripped = text.strip()
+    if language == "en":
+        return stripped
+    return _ZH_TOKEN_SPACE.sub("", stripped)
 
 
 class ParaformerSTTHandler(BaseSTTHandler):
@@ -87,10 +92,10 @@ class ParaformerSTTHandler(BaseSTTHandler):
         gen_kwargs: dict[str, Any] = {},
     ) -> None:
         logger.info("Loading Paraformer STT model: %s", model_name)
-        if len(model_name.split("/")) > 1:
-            model_name = model_name.split("/")[-1]
-        self.language = model_name.split("-")[1] if "-" in model_name else "zh"
-        self.device = device
+        # Only the last part names the language; FunASR still needs the full path or ID.
+        checkpoint = Path(model_name).name
+        self.language = checkpoint.split("-")[1] if "-" in checkpoint else "zh"
+        self.device = resolve_device(device, TORCH_DEVICES, "Paraformer STT")
         self.gen_kwargs = dict(gen_kwargs)
         self._prepare_hotwords()
         try:
@@ -102,44 +107,21 @@ class ParaformerSTTHandler(BaseSTTHandler):
             ) from exc
         cached_kwargs = _cached_model_path(model_name)
         self._shared = get_shared_model(
-            ("stt", "paraformer", model_name, canonical_device(device)),
-            lambda: AutoModel(model=model_name, device=device, **cached_kwargs),
+            ("stt", "paraformer", model_name, canonical_device(self.device)),
+            lambda: AutoModel(model=model_name, device=self.device, **cached_kwargs),
         )
         self.model = self._shared.load()
         self.warmup()
 
     def _prepare_hotwords(self) -> None:
-        """Normalize text-level hotword corrections for SEACO output format.
-
-        Supports four inputs (composable):
-
-        - ``hotword`` (str): model-level terms, space-separated.
-        - ``hotword_file`` (str): same as above but read from a file (one term
-          per line, ``#`` comments).
-        - ``postprocess_hotwords`` (JSON str or dict): text-level corrections
-          mapping wrong text to target text.
-        - ``postprocess_hotword_file`` (str): same as above but read from a
-          file. Each line is either a bare target term (fuzzy) or an explicit
-          mapping ``错词=>目标词``; ``#`` lines are comments.
-
-        SEACO outputs per-character spaced text, so explicit keys and values
-        are re-spaced here; otherwise exact-substring matching can never hit.
-        Example: ``{"皮酒病": "脐腐病"}`` becomes ``{"皮 酒 病": "脐 腐 病"}``.
-        """
-        # Model-level hotword file -> space-joined string.
+        """Normalize files and SEACO spacing for model and text hotwords."""
         hotword_file = self.gen_kwargs.pop("hotword_file", None)
         if hotword_file:
             terms = self._read_hotword_terms(hotword_file)
             if terms:
                 existing = str(self.gen_kwargs.get("hotword") or "").strip()
-                self.gen_kwargs["hotword"] = " ".join(
-                    filter(None, [existing, *terms]),
-                )
+                self.gen_kwargs["hotword"] = " ".join(filter(None, [existing, *terms]))
 
-        # Text-level corrections: file overrides inline JSON when both absent;
-        # inline JSON wins if already present. Popped from gen_kwargs so the
-        # mapping is applied here (process) instead of being forwarded to
-        # funasr's generate(), which ignores it.
         postprocess_file = self.gen_kwargs.pop("postprocess_hotword_file", None)
         raw = self.gen_kwargs.pop("postprocess_hotwords", None)
         if postprocess_file and not raw:
@@ -151,64 +133,47 @@ class ParaformerSTTHandler(BaseSTTHandler):
             try:
                 raw = json.loads(raw)
             except json.JSONDecodeError:
-                logger.warning(
-                    "Ignoring invalid postprocess_hotwords JSON: %r", raw,
-                )
+                logger.warning("Ignoring invalid postprocess_hotwords JSON: %r", raw)
                 self._postprocess_hotwords = {}
                 return
         if not isinstance(raw, dict):
             logger.warning(
-                "Ignoring postprocess_hotwords: expected a JSON object mapping "
-                "wrong text to target text, got %r", raw,
+                "Ignoring postprocess_hotwords: expected a JSON object mapping wrong text to target text, got %r",
+                raw,
             )
             self._postprocess_hotwords = {}
             return
-        self._postprocess_hotwords = {
-            _space_each(str(wrong)): _space_each(str(right))
-            for wrong, right in raw.items()
-        }
-        logger.info(
-            "Paraformer text-level hotwords: %s", self._postprocess_hotwords,
-        )
+        self._postprocess_hotwords = {_space_each(str(wrong)): _space_each(str(right)) for wrong, right in raw.items()}
+        logger.info("Paraformer text-level hotwords: %s", self._postprocess_hotwords)
 
     @staticmethod
     def _read_hotword_terms(path: str) -> list[str]:
-        """Read model-level hotword terms from a file (one per line)."""
         terms: list[str] = []
         with open(path, encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                terms.append(line)
+                if line and not line.startswith("#"):
+                    terms.append(line)
         if not terms:
             logger.warning("No hotwords found in %s", path)
         return terms
 
     @staticmethod
     def _read_postprocess_hotwords(path: str) -> dict[str, str]:
-        """Read text-level hotword corrections from a file.
-
-        Each line is either a bare target term (self-mapping, fuzzy mode) or an
-        explicit mapping ``错词=>目标词`` (or ``错词->目标词``). ``#`` lines are
-        comments.
-        """
         mapping: dict[str, str] = {}
         with open(path, encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
                 if not line or line.startswith("#"):
                     continue
-                for sep in ("=>", "->"):
-                    if sep in line:
-                        wrong, right = line.split(sep, 1)
-                        wrong = wrong.strip()
-                        right = right.strip()
+                for separator in ("=>", "->"):
+                    if separator in line:
+                        wrong, right = (part.strip() for part in line.split(separator, 1))
                         if wrong and right:
                             mapping[wrong] = right
                         break
                 else:
-                    mapping[line] = line  # bare term -> fuzzy target
+                    mapping[line] = line
         if not mapping:
             logger.warning("No hotword corrections found in %s", path)
         return mapping
@@ -220,25 +185,19 @@ class ParaformerSTTHandler(BaseSTTHandler):
         n_steps = 1
         dummy_input = np.array([0] * 512, dtype=np.float32)
         for _ in range(n_steps):
-            _ = self._shared.run(lambda m: m.generate(dummy_input))[0]["text"].strip().replace(" ", "")
+            _ = _join_tokens(self._shared.run(lambda m: m.generate(dummy_input))[0]["text"], self.language)
 
     def _apply_text_hotwords(self, text: str) -> str:
-        """Apply text-level hotword corrections to raw ASR output.
-
-        Runs on the SEACO-spaced text *before* space-stripping: keys/values
-        were normalized to per-character spacing in ``_prepare_hotwords`` so
-        exact-substring replacement matches the model's ``"皮 酒 病"`` output.
-        """
         for wrong, right in getattr(self, "_postprocess_hotwords", {}).items():
-            if wrong in text:
-                text = text.replace(wrong, right)
+            text = text.replace(wrong, right)
         return text
 
     def process(self, vad_audio: STTIn) -> Iterator[STTOut]:
         logger.debug("infering paraformer...")
 
-        raw_text = self._shared.run(lambda m: m.generate(vad_audio.audio, **self.gen_kwargs))[0]["text"].strip()
-        pred_text = self._apply_text_hotwords(raw_text).replace(" ", "")
+        started_at_s = perf_counter()
+        raw_text = self._shared.run(lambda m: m.generate(vad_audio.audio, **self.gen_kwargs))[0]["text"]
+        pred_text = _join_tokens(self._apply_text_hotwords(raw_text), self.language)
         # Same idea as ChatTTSHandler: MPS cache clear only on Apple Silicon.
         if self.device == "mps":
             torch.mps.empty_cache()
@@ -247,16 +206,8 @@ class ParaformerSTTHandler(BaseSTTHandler):
         console.print(f"[yellow]USER: {pred_text}")
 
         if vad_audio.mode == "progressive":
-            yield PartialTranscription(
-                text=pred_text,
-                turn_id=vad_audio.turn_id,
-                turn_revision=vad_audio.turn_revision,
-            )
-        else:
-            yield Transcription(
-                text=pred_text,
-                language_code=self.language,
-                turn_id=vad_audio.turn_id,
-                turn_revision=vad_audio.turn_revision,
-                speech_stopped_at_s=vad_audio.created_at_s,
-            )
+            yield PartialTranscription.from_audio(vad_audio, pred_text)
+            return
+
+        self._record_final_stt(vad_audio, perf_counter() - started_at_s)
+        yield Transcription.from_audio(vad_audio, pred_text, self.language)

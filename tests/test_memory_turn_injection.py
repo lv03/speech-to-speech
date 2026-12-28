@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+from threading import Event
 from types import SimpleNamespace
 from typing import Any
 
@@ -51,6 +52,7 @@ class _Provider:
 def _handler(provider: Any | None) -> ResponsesApiModelHandler:
     handler = object.__new__(ResponsesApiModelHandler)
     handler.memory_provider = provider
+    handler.stop_event = Event()
     return handler
 
 
@@ -172,36 +174,24 @@ def test_out_of_band_requests_are_left_alone() -> None:
 
 def _drivable_handler(provider: Any) -> ResponsesApiModelHandler:
     """一个能跑 ``process()`` 的 handler（字段照 tests/test_responses_api_language_model 的工厂）。"""
-    from threading import BoundedSemaphore, Lock
-
-    from speech_to_speech.LLM import base_openai_compatible_language_model as mod
     from speech_to_speech.LLM.responses_api_language_model import ResponsesApiModelHandler as H
 
-    handler = object.__new__(H)
-    handler.model_name = "test-model"
-    handler.stream = True
-    handler.stream_batch_sentences = 1
-    handler.gen_kwargs = {}
-    handler.request_timeout_s = 20.0
-    handler.request_timeout = 20.0
-    handler.disable_thinking = False
-    handler.reasoning_effort = "none"
-    handler._extra_body = H._build_extra_body("http://fake/v1", False, "none")
-    handler.user_role = "user"
-    handler.cancel_scope = None
-    handler.speculative_turns = None
-    handler.tools = None
-    handler.tools_choice = None
-    handler.enable_lang_prompt = False
-    handler.compactor = None
-    handler.audio_max_tokens = 80
-    handler.audio_temperature = 0.0
-    handler.audio_content_type = "input_audio"
-    handler.audio_history_turns = 1
-    handler._prefetch_worker_slots = BoundedSemaphore(mod.PREFETCH_PROVIDER_WORKER_LIMIT)
-    handler._prefetch_workers_lock = Lock()
-    handler._prefetch_workers = set()
+    class _NoWarmup(H):
+        def warmup(self) -> None:
+            pass
+
+    handler = object.__new__(_NoWarmup)
+    handler.setup(
+        model_name="test-model",
+        stream=True,
+        stream_batch_sentences=1,
+        base_url="http://fake/v1",
+        api_key="test",
+        disable_thinking=False,
+        reasoning_effort="none",
+    )
     handler.memory_provider = provider
+    handler.stop_event = Event()
     return handler
 
 
@@ -223,7 +213,7 @@ def test_only_the_request_sending_handler_gets_the_provider() -> None:
 
 def test_the_block_reaches_the_serialized_provider_payload() -> None:
     from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
-    from speech_to_speech.LLM.chat import make_user_message
+    from speech_to_speech.LLM.chat import make_system_message, make_user_message
     from speech_to_speech.pipeline.cancel_scope import CancelScope
     from speech_to_speech.pipeline.messages import GenerateResponseRequest
 
@@ -232,14 +222,14 @@ def test_the_block_reaches_the_serialized_provider_payload() -> None:
     handler.cancel_scope = CancelScope()
     captured: dict[str, Any] = {}
 
-    def fake_request(api_input: Any, optional_kwargs: Any) -> Any:
+    def fake_request(api_input: Any, optional_kwargs: Any, **_kwargs: Any) -> Any:
         captured["input"] = api_input
         raise RuntimeError("stop before the network")
 
     handler._request = fake_request
 
     config = RuntimeConfig()
-    config.chat.init_chat(make_user_message("（系统提示）"))
+    config.chat.add_item(make_system_message("（系统提示）"))
     config.chat.add_item(make_user_message("我对什么过敏"))
     request = GenerateResponseRequest(runtime_config=config, turn_id="turn_9", turn_revision=1)
 

@@ -86,7 +86,7 @@ def parse_command(argv: Sequence[str] | None = None) -> tuple[Command, list[str]
     command_args = list(sys.argv[1:] if argv is None else argv)
     parser = _command_parser()
     if not command_args:
-        parser.error("a command is required: serve, talk, or local")
+        parser.error("a command is required: serve, talk, local, or voiceprint")
     if command_args[0] in {"-h", "--help"}:
         parser.print_help()
         raise SystemExit(0)
@@ -154,11 +154,40 @@ def parse_talk_arguments(argv: Sequence[str]) -> RealtimeAudioClientConfig:
         default=defaults.voice,
         help="session.audio.output.voice (for example bm_fable, marin, or alloy).",
     )
+    parser.add_argument("--voices", nargs="+", default=[], help="Voice names to cycle with terminal arrow keys.")
     parser.add_argument("--print-json", action="store_true", default=defaults.print_json)
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        default=defaults.verbose,
+        help="Show routine logs, tool details, and Realtime events alongside the conversation.",
+    )
     parser.add_argument(
         "--block-mic-during-playback",
         action="store_true",
         default=defaults.block_mic_during_playback,
+    )
+    parser.add_argument(
+        "--vad-threshold",
+        type=float,
+        default=defaults.vad_threshold,
+        help="session.audio.input.turn_detection.threshold, from 0 to 1. Defaults to the server's VAD threshold.",
+    )
+    parser.add_argument(
+        "--interrupt-response",
+        action=argparse.BooleanOptionalAction,
+        default=defaults.interrupt_response,
+        help=(
+            "Let user speech cancel the active response and clear queued playback. "
+            "With --no-interrupt-response the microphone stays open and speech is still transcribed."
+        ),
+    )
+    parser.add_argument(
+        "--echo-cancellation",
+        action="store_true",
+        default=defaults.echo_cancellation,
+        help="Remove speaker playback from the microphone so voice barge-in works on speakers. "
+        "Not needed with headphones or a headset.",
     )
     parser.add_argument(
         "--log-transcripts",
@@ -170,6 +199,7 @@ def parse_talk_arguments(argv: Sequence[str]) -> RealtimeAudioClientConfig:
     )
     parser.add_argument(
         "--connection-retry-timeout",
+        dest="connection_retry_timeout_s",
         type=float,
         default=defaults.connection_retry_timeout_s,
         help="Seconds to wait for the Realtime endpoint to become available.",
@@ -184,43 +214,12 @@ def parse_talk_arguments(argv: Sequence[str]) -> RealtimeAudioClientConfig:
             "S2S_MEMORY_BACKEND; voicemem requires its own venv and sidecar paths."
         ),
     )
-    parser.add_argument(
-        "--memory-sidecar-python",
-        dest="memory_sidecar_python",
-        default=None,
-        help="Interpreter that has voicemem installed (its own venv, never this runtime).",
-    )
-    parser.add_argument(
-        "--memory-sidecar-script",
-        dest="memory_sidecar_script",
-        default=None,
-        help="Path to the memory sidecar JSONL entry point.",
-    )
-    parser.add_argument(
-        "--memory-root",
-        dest="memory_root",
-        default=None,
-        help="App-private directory for the memory store.",
-    )
-    parser.add_argument(
-        "--memory-extraction-base-url",
-        dest="memory_extraction_base_url",
-        default=None,
-        help="OpenAI-compatible endpoint used for memory fact extraction (required when memory is on).",
-    )
-    parser.add_argument(
-        "--memory-extraction-model",
-        dest="memory_extraction_model",
-        default=None,
-        help="Chat model used for memory fact extraction.",
-    )
-    parser.add_argument(
-        "--memory-max-chars",
-        dest="memory_max_chars",
-        type=int,
-        default=1200,
-        help="Maximum characters of the memory block injected into a response.",
-    )
+    parser.add_argument("--memory-sidecar-python", dest="memory_sidecar_python", default=None)
+    parser.add_argument("--memory-sidecar-script", dest="memory_sidecar_script", default=None)
+    parser.add_argument("--memory-root", dest="memory_root", default=None)
+    parser.add_argument("--memory-extraction-base-url", dest="memory_extraction_base_url", default=None)
+    parser.add_argument("--memory-extraction-model", dest="memory_extraction_model", default=None)
+    parser.add_argument("--memory-max-chars", dest="memory_max_chars", type=int, default=1200)
     namespace = parser.parse_args(list(argv))
     tools: list[dict[str, Any]] = []
     tool_executor = None
@@ -243,24 +242,24 @@ def parse_talk_arguments(argv: Sequence[str]) -> RealtimeAudioClientConfig:
         output_device=namespace.output_device,
         instructions=namespace.instructions,
         voice=namespace.voice,
+        voice_choices=namespace.voices,
         print_json=namespace.print_json,
+        verbose=namespace.verbose,
         block_mic_during_playback=namespace.block_mic_during_playback,
+        vad_threshold=namespace.vad_threshold,
+        interrupt_response=namespace.interrupt_response,
+        echo_cancellation=namespace.echo_cancellation,
         log_transcripts=namespace.log_transcripts,
-        connection_retry_timeout_s=namespace.connection_retry_timeout,
+        connection_retry_timeout_s=namespace.connection_retry_timeout_s,
         tools=tools,
         tool_executor=tool_executor,
         tool_response_create=tool_response_create,
-        # `talk` has no wake-word gate, so the explicit CLI opt-in is the permission.
         memory_provider=_build_memory_provider(namespace, unlocked=True),
     )
 
 
 def _build_memory_provider(namespace: argparse.Namespace, *, unlocked: bool = False):
-    """Build the optional memory provider. Returns None unless explicitly enabled.
-
-    ``unlocked`` mirrors the security gate. Callers that own a wake-word gate must
-    leave it False and unlock the provider from the gate callback instead.
-    """
+    """Build optional memory only when explicitly enabled; talk has no gate."""
     backend = getattr(namespace, "memory_backend", "off")
     if backend == "off":
         return None
@@ -318,7 +317,9 @@ def _voiceprint_parser() -> argparse.ArgumentParser:
     enroll_parser = subparsers.add_parser("enroll", help="Record microphone takes and save a voiceprint profile.")
     enroll_parser.add_argument("--name", default="default", help="Profile name (used in the default output path).")
     enroll_parser.add_argument("--takes", type=int, default=5, help="Number of enrollment takes. Default is 5.")
-    enroll_parser.add_argument("--take-duration", type=float, default=4.0, help="Seconds per take, between 2 and 10. Default is 4.0.")
+    enroll_parser.add_argument(
+        "--take-duration", type=float, default=4.0, help="Seconds per take, between 2 and 10. Default is 4.0."
+    )
     enroll_parser.add_argument(
         "--wake-word",
         default=DEFAULT_WAKE_WORD,
@@ -326,10 +327,14 @@ def _voiceprint_parser() -> argparse.ArgumentParser:
     )
     enroll_parser.add_argument("--output", type=Path, default=None, help="Output .npz path.")
     verify_parser = subparsers.add_parser("verify", help="Record one take and score it against a profile.")
-    verify_parser.add_argument("--profile", type=Path, default=None, help="Profile path. Defaults to the default profile.")
+    verify_parser.add_argument(
+        "--profile", type=Path, default=None, help="Profile path. Defaults to the default profile."
+    )
     verify_parser.add_argument("--threshold", type=float, default=None, help="Acceptance threshold for the verdict.")
     info_parser = subparsers.add_parser("info", help="Show a stored profile's metadata.")
-    info_parser.add_argument("--profile", type=Path, default=None, help="Profile path. Defaults to the default profile.")
+    info_parser.add_argument(
+        "--profile", type=Path, default=None, help="Profile path. Defaults to the default profile."
+    )
     info_parser.add_argument("--json", action="store_true", help="Output machine-readable JSON instead of text.")
     return parser
 
@@ -428,16 +433,64 @@ def run_voiceprint_command(command_args: list[str]) -> None:
     parser.error(f"unknown action {namespace.action!r}")
 
 
+def _run_file_command(command: Command, command_args: list[str]) -> None:
+    from speech_to_speech.config import ConfigurationError, load_config, resolve_config
+
+    parser = argparse.ArgumentParser(prog=f"speech-to-speech {command}", allow_abbrev=False, exit_on_error=False)
+    parser.add_argument("-f", "--file", action="append", metavar="YAML", help="Read a YAML configuration file.")
+    parser.add_argument("--name", action="append", help="Select one pipeline definition; repeat for distinct names.")
+    if "-h" in command_args or "--help" in command_args:
+        parser.print_help()
+        raise SystemExit(0)
+    try:
+        namespace, unknown = parser.parse_known_args(command_args)
+    except argparse.ArgumentError:
+        parser.exit(2, "Configuration error: use --file YAML and optional --name values.\n")
+    if unknown:
+        parser.error("File mode accepts only --file and --name; put settings in the YAML file.")
+    if not namespace.file or len(namespace.file) != 1:
+        parser.error("Specify exactly one configuration file with -f or --file.")
+    if command == "talk" and namespace.name is not None:
+        parser.error("talk does not accept --name.")
+    try:
+        document = load_config(namespace.file[0])
+        config = resolve_config(
+            document,
+            names=namespace.name,
+            include_client=command == "local",
+            client_only=command == "talk",
+        )
+        if command != "talk" and len(config.pipelines) != 1:
+            parser.error("serve and local require exactly one selected definition; use --name.")
+    except (ConfigurationError, ImportError):
+        parser.exit(2, "Configuration error: check the YAML file, selected names, and required environment settings.\n")
+    try:
+        from speech_to_speech.configured_runtime import run_configured_command
+
+        run_configured_command(command, config)
+    except ConfigurationError:
+        parser.exit(2, "Configuration error: check the configured runtime and client settings.\n")
+    except Exception:
+        parser.exit(1, "Configured startup failed; check the selected backends and runtime resources.\n")
+
+
 def main() -> None:
     command, command_args = parse_command()
+    if command == "voiceprint":
+        run_voiceprint_command(command_args)
+        return
+    if any(
+        argument.startswith("-f") or argument == "--file" or argument.startswith("--file=") for argument in command_args
+    ):
+        _run_file_command(command, command_args)
+        return
+    if any(argument == "--name" or argument.startswith("--name=") for argument in command_args):
+        _command_parser().error("--name requires a configuration file.")
     if command == "talk":
         config = parse_talk_arguments(command_args)
         set_log_transcripts(config.log_transcripts)
         warn_if_log_transcripts_enabled()
         run_realtime_audio_client(config)
-        return
-    if command == "voiceprint":
-        run_voiceprint_command(command_args)
         return
 
     from speech_to_speech.s2s_pipeline import run_pipeline_command

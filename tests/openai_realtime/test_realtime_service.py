@@ -5,14 +5,14 @@ validated for correct type, attributes, and state transitions.
 """
 
 import base64
+import hashlib
 import json
+import logging
+from functools import partial
 from queue import Queue
 from threading import Event, Thread
-from time import sleep
 
 import numpy as np
-import logging
-
 import pytest
 from openai.types.realtime import (
     ConversationItemCreatedEvent,
@@ -30,6 +30,8 @@ from openai.types.realtime import (
     ResponseAudioTranscriptDeltaEvent,
     ResponseAudioTranscriptDoneEvent,
     ResponseCancelEvent,
+    ResponseContentPartAddedEvent,
+    ResponseContentPartDoneEvent,
     ResponseCreatedEvent,
     ResponseCreateEvent,
     ResponseDoneEvent,
@@ -48,11 +50,15 @@ from openai.types.realtime.conversation_item import (
     RealtimeConversationItemFunctionCallOutput,
     RealtimeConversationItemUserMessage,
 )
+from openai.types.realtime.realtime_audio_input_turn_detection import ServerVad
 
 from speech_to_speech.api.openai_realtime.service import (
     CHUNK_SIZE_BYTES,
     RealtimeService,
+    SpeechToSpeechInputAudioTranscriptionSnapshotEvent,
 )
+from speech_to_speech.LLM.lm_output_processor import LMOutputProcessor
+from speech_to_speech.LLM.tool_call.function_call import FunctionToolCall
 from speech_to_speech.pipeline.events import (
     AssistantOutputEvent,
     AssistantResponseDoneEvent,
@@ -71,13 +77,82 @@ from speech_to_speech.pipeline.messages import (
     AssistantTextPart,
     AssistantToolCallPart,
     GenerateResponseRequest,
+    LLMResponseChunk,
     ResponsePrefetchTransaction,
+    TTSInput,
 )
-from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
+from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker, TurnPhase
+from speech_to_speech.pipeline.turn_latency import TURN_LATENCY_METADATA_KEY
+from speech_to_speech.speech_languages import SpeechLanguageCapabilities
+from tests.turns import reopen
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _enable_transcript_snapshots(service, conn_id):
+    service.handle_session_update(
+        conn_id,
+        SessionUpdateEvent.model_validate(
+            {
+                "type": "session.update",
+                "session": {
+                    "type": "realtime",
+                    "extensions": ["speech_to_speech.input_audio_transcription.snapshot"],
+                },
+            }
+        ),
+    )
+
+
+def _pending_prefetch(st):
+    transaction = ResponsePrefetchTransaction()
+    prefetch = GenerateResponseRequest(
+        runtime_config=st.runtime_config,
+        prefetch_transaction=transaction,
+    )
+    st.tool_followup_prefetch_request = prefetch
+    st.tool_followup_prefetch_origin_response_key = "response_origin"
+    return transaction, prefetch
+
+
+def _speculative_service(runtime_config, should_listen, text_prompt_queue=None):
+    tracker = SpeculativeTurnTracker()
+    service = RealtimeService(
+        text_prompt_queue=text_prompt_queue, should_listen=should_listen, speculative_turns=tracker
+    )
+    conn_id = service.register()
+    service._state(conn_id).runtime_config = runtime_config
+    return service, conn_id, tracker
+
+
+def _start_lookup_response(st, response_key):
+    call = RealtimeConversationItemFunctionCall(
+        type="function_call",
+        id="fc_lookup",
+        call_id="call_lookup",
+        name="lookup",
+        arguments="{}",
+    )
+    assert st.runtime_config.chat.add_provisional_generation_items(response_key, [call]) is not None
+    st.in_response = True
+    st.current_response_id = "resp_origin"
+    st.current_response_key = response_key
+    st.pending_function_calls = {0: call}
+    return call
+
+
+def _lookup_result(call_id):
+    return ConversationItemCreateEvent(
+        type="conversation.item.create",
+        item={"type": "function_call_output", "call_id": call_id, "output": "result"},
+    )
+
+
+@pytest.fixture
+def dispatch(service, conn_id):
+    return partial(service.dispatch_pipeline_event, conn_id)
 
 
 def _pcm_bytes(n_samples: int) -> bytes:
@@ -91,6 +166,42 @@ def _b64_pcm(n_samples: int) -> str:
 
 def _make_audio_append(audio_b64: str) -> InputAudioBufferAppendEvent:
     return InputAudioBufferAppendEvent(type="input_audio_buffer.append", audio=audio_b64)
+
+
+def _seed_tool_latency(service, conn_id, *, origin_active=False):
+    """A measured tool request whose result is ready for a follow-up."""
+    st = service._state(conn_id)
+    call = RealtimeConversationItemFunctionCall(type="function_call", call_id="call_1", name="lookup", arguments="{}")
+    st.runtime_config.chat.add_item(call)
+    st.runtime_config.chat.add_item(
+        RealtimeConversationItemFunctionCallOutput(
+            type="function_call_output",
+            call_id="call_1",
+            output="result",
+        )
+    )
+    st.input_turn_by_call_id["call_1"] = ("turn_1", 0, None)
+    st.in_response = True
+    st.current_response_id = "resp_origin"
+    st.current_response_key = "response_origin"
+    st.current_response_turn_id = "turn_1"
+    st.current_response_turn_revision = 0
+    st.pending_function_calls = {0: call}
+    service.bind_response_latency_tracker(conn_id, "response_origin", turn_id="turn_1", turn_revision=0)
+    tracker = service.turn_latency_store.get_response("response_origin")
+    tracker.start_llm()
+    tracker.record_llm(0.7)
+    if not origin_active:
+        service.finish_response(conn_id, response_key="response_origin")
+
+
+def _finish_latency(service, conn_id, request):
+    tracker = service.turn_latency_store.get_response(request.response_key)
+    tracker.start_llm()
+    tracker.record_llm(0.8)
+    events = service.finish_response(conn_id, response_key=request.response_key)
+    done = next(event for event in events if isinstance(event, ResponseDoneEvent))
+    return json.loads(done.response.metadata[TURN_LATENCY_METADATA_KEY])
 
 
 # ===================================================================
@@ -168,6 +279,180 @@ class TestConnectionLifecycle:
         assert evt.event_id.startswith("event_")
         assert evt.session is not None
         assert evt.session.instructions == "Be concise"
+
+    def test_session_language_update_and_auto_reset_are_reported(self, service, conn_id, runtime_config):
+        for requested, expected in (("es", "es"), (" EN ", "en"), ("Spanish", "es"), ("Auto", "auto")):
+            update = SessionUpdateEvent.model_validate(
+                {
+                    "type": "session.update",
+                    "session": {"type": "realtime", "audio": {"input": {"transcription": {"language": requested}}}},
+                }
+            )
+            assert service.handle_session_update(conn_id, update) is None
+            updated = service.build_session_updated(conn_id)
+            assert updated.session.audio.input.transcription.language == expected
+            assert runtime_config.selected_language == expected
+
+    def test_demo_default_language_preserves_fixed_backend_session_config(self, service, conn_id):
+        import json
+        import shutil
+        import subprocess
+        from pathlib import Path
+
+        node = shutil.which("node")
+        if node is None:
+            pytest.skip("Node.js is required for demo client tests")
+        service.stt_auto_reset_supported = False
+        supported = service.get_language_capabilities()["conversation"]["session_auto_supported"]
+        script = f"""
+const {{ S2sRealtimeClient }} = await import("./demo/s2s-realtime-client.js");
+const client = new S2sRealtimeClient({{ transport: "websocket", language: "auto" }});
+client._autoLanguageSupported = {json.dumps(supported)};
+console.log(JSON.stringify(client._sessionConfig().audio.input.transcription));
+"""
+        transcription = json.loads(
+            subprocess.check_output(
+                [node, "--input-type=module", "-e", script],
+                cwd=Path(__file__).resolve().parents[2],
+                text=True,
+            )
+        )
+        assert "language" not in transcription
+        update = SessionUpdateEvent.model_validate(
+            {
+                "type": "session.update",
+                "session": {
+                    "type": "realtime",
+                    "instructions": "Keep these instructions",
+                    "audio": {"input": {"transcription": transcription}},
+                },
+            }
+        )
+        assert service.handle_session_update(conn_id, update) is None
+        assert service.build_session_updated(conn_id).session.instructions == "Keep these instructions"
+
+    def test_unsupported_session_language_is_rejected_without_changing_effective_config(
+        self, service, conn_id, runtime_config
+    ):
+        service.stt_supported_languages = {"en", "es"}
+        service.tts_supported_languages = {"en"}
+        update = SessionUpdateEvent.model_validate(
+            {
+                "type": "session.update",
+                "session": {"type": "realtime", "audio": {"input": {"transcription": {"language": "es"}}}},
+            }
+        )
+
+        error = service.handle_session_update(conn_id, update)
+
+        assert isinstance(error, RealtimeErrorEvent)
+        assert "TTS" in error.error.message
+        assert runtime_config.selected_language is None
+
+    @staticmethod
+    def _language_update(language, **session):
+        return SessionUpdateEvent.model_validate(
+            {
+                "type": "session.update",
+                "session": {
+                    "type": "realtime",
+                    **session,
+                    "audio": {"input": {"transcription": {"language": language}}},
+                },
+            }
+        )
+
+    def _enable_stt_fallback(self, service, *, supports_auto=True):
+        service.stt_supported_languages = {"en", "es"}
+        service.stt_language_capabilities = SpeechLanguageCapabilities(frozenset({"en", "es"}), True, supports_auto)
+        service.stt_unsupported_language_auto = True
+
+    def test_unsupported_stt_language_falls_back_to_auto_and_session_updated_reports_it(
+        self, service, conn_id, runtime_config
+    ):
+        self._enable_stt_fallback(service)
+        service.tts_supported_languages = {"en", "es", "ru"}
+
+        update = self._language_update("ru", instructions="Keep these instructions")
+        assert service.handle_session_update(conn_id, update) is None
+
+        assert runtime_config.selected_language == "auto"
+        updated = service.build_session_updated(conn_id).session
+        assert updated.audio.input.transcription.language == "auto"
+        assert updated.instructions == "Keep these instructions"
+
+    def test_supported_language_after_a_fallback_is_applied_as_selected(self, service, conn_id, runtime_config):
+        self._enable_stt_fallback(service)
+
+        assert service.handle_session_update(conn_id, self._language_update("ru")) is None
+        assert service.handle_session_update(conn_id, self._language_update("es")) is None
+
+        assert runtime_config.selected_language == "es"
+        assert service.build_session_updated(conn_id).session.audio.input.transcription.language == "es"
+
+    @pytest.mark.parametrize("supports_auto", [False, None])
+    def test_fallback_needs_declared_automatic_detection(self, service, conn_id, runtime_config, supports_auto):
+        self._enable_stt_fallback(service, supports_auto=supports_auto)
+        service.tts_supported_languages = {"en", "es", "ru"}
+
+        error = service.handle_session_update(conn_id, self._language_update("ru"))
+
+        assert isinstance(error, RealtimeErrorEvent)
+        assert "STT" in error.error.message
+        assert runtime_config.selected_language is None
+
+    def test_fallback_is_refused_when_the_tts_cannot_speak_the_language_either(self, service, conn_id, runtime_config):
+        self._enable_stt_fallback(service)
+        service.tts_supported_languages = {"en"}
+        assert service.handle_session_update(conn_id, self._language_update("en", instructions="Before")) is None
+
+        error = service.handle_session_update(conn_id, self._language_update("ru", instructions="After"))
+
+        assert isinstance(error, RealtimeErrorEvent)
+        assert "TTS" in error.error.message
+        assert runtime_config.selected_language == "en"
+        assert service.build_session_updated(conn_id).session.instructions == "Before"
+
+    def test_fallback_does_not_hide_a_language_only_the_tts_lacks(self, service, conn_id, runtime_config):
+        self._enable_stt_fallback(service)
+        service.stt_supported_languages = {"en", "nl"}
+        service.tts_supported_languages = {"en"}
+
+        error = service.handle_session_update(conn_id, self._language_update("nl"))
+
+        assert isinstance(error, RealtimeErrorEvent)
+        assert "TTS" in error.error.message
+        assert runtime_config.selected_language is None
+
+    def test_parakeet_route_rejects_named_session_language(self, service, conn_id, runtime_config):
+        # Parakeet advertises no steerable STT languages to the session handler.
+        service.stt_supported_languages = set()
+        update = SessionUpdateEvent.model_validate(
+            {
+                "type": "session.update",
+                "session": {"type": "realtime", "audio": {"input": {"transcription": {"language": "es"}}}},
+            }
+        )
+
+        error = service.handle_session_update(conn_id, update)
+
+        assert isinstance(error, RealtimeErrorEvent)
+        assert "STT" in error.error.message
+        assert runtime_config.selected_language is None
+
+    def test_accepted_session_language_is_sent_without_surrounding_space(self, service, conn_id, runtime_config):
+        service.stt_supported_languages = {"es"}
+        service.tts_supported_languages = {"es"}
+        update = SessionUpdateEvent.model_validate(
+            {
+                "type": "session.update",
+                "session": {"type": "realtime", "audio": {"input": {"transcription": {"language": " es "}}}},
+            }
+        )
+
+        assert service.handle_session_update(conn_id, update) is None
+        assert runtime_config.selected_language == "es"
+        assert service.build_session_updated(conn_id).session.audio.input.transcription.language == "es"
 
 
 # ===================================================================
@@ -306,6 +591,21 @@ class TestHandleSessionUpdate:
         service.handle_session_update(conn_id, evt)
         assert runtime_config.session.audio.output.voice == "nova"
         assert runtime_config.session.audio.input.turn_detection.type == "server_vad"
+
+    def test_session_update_extensions_from_documented_payload(self, service, conn_id, runtime_config):
+        raw = {
+            "type": "session.update",
+            "session": {
+                "type": "realtime",
+                "extensions": ["speech_to_speech.input_audio_transcription.snapshot"],
+            },
+        }
+        parsed = service.parse_client_event(raw)
+        assert parsed is not None
+        assert isinstance(parsed, SessionUpdateEvent)
+        err = service.handle_session_update(conn_id, parsed)
+        assert err is None
+        assert runtime_config.input_audio_transcription_snapshots_enabled is True
 
     def test_session_update_merges_partial_updates(self, service, conn_id, runtime_config):
         """Partial updates preserve previously-set fields."""
@@ -493,7 +793,7 @@ class TestDeferConversationItemsDuringResponse:
         created = [e for e in events if isinstance(e, ConversationItemCreatedEvent)]
         assert len(created) == 2
 
-    def test_function_call_output_flushes_at_logical_generation_done(self, service, conn_id):
+    def test_function_call_output_flushes_at_logical_generation_done(self, dispatch, service, conn_id):
         from openai.types.realtime.realtime_conversation_item_function_call import (
             RealtimeConversationItemFunctionCall,
         )
@@ -516,10 +816,7 @@ class TestDeferConversationItemsDuringResponse:
         assert service.handle_conversation_item_create(conn_id, evt) == []
         assert len(st.deferred_items) == 1
 
-        created = service.dispatch_pipeline_event(
-            conn_id,
-            ResponseGenerationDoneEvent(response_key="response_1", call_ids=["call_1"]),
-        )
+        created = dispatch(ResponseGenerationDoneEvent(response_key="response_1", call_ids=["call_1"]))
 
         assert created == []
         assert st.deferred_items == []
@@ -533,7 +830,7 @@ class TestDeferConversationItemsDuringResponse:
         assert isinstance(finish_events[-1], ConversationItemCreatedEvent)
         assert st.pending_item_acks == []
 
-    def test_fast_tool_output_does_not_overtake_trailing_origin_items(self, service, conn_id):
+    def test_fast_tool_output_does_not_overtake_trailing_origin_items(self, dispatch, service, conn_id):
         st = service._state(conn_id)
         chat = st.runtime_config.chat
         response_key = "response_origin"
@@ -573,10 +870,7 @@ class TestDeferConversationItemsDuringResponse:
         )
         assert chat.add_provisional_generation_items(response_key, [trailing_message, second_call]) is not None
 
-        service.dispatch_pipeline_event(
-            conn_id,
-            ResponseGenerationDoneEvent(response_key=response_key, call_ids=["call_1", "call_2"]),
-        )
+        dispatch(ResponseGenerationDoneEvent(response_key=response_key, call_ids=["call_1", "call_2"]))
 
         assert [item.type for item in chat.buffer] == [
             "function_call",
@@ -588,6 +882,7 @@ class TestDeferConversationItemsDuringResponse:
 
     def test_early_tool_output_ack_follows_trailing_origin_output(
         self,
+        dispatch,
         service,
         conn_id,
         text_prompt_queue,
@@ -613,8 +908,7 @@ class TestDeferConversationItemsDuringResponse:
 
         tool_event = next(
             event
-            for event in service.dispatch_pipeline_event(
-                conn_id,
+            for event in dispatch(
                 AssistantOutputEvent(
                     response_key=response_key,
                     tools=[
@@ -642,23 +936,14 @@ class TestDeferConversationItemsDuringResponse:
             == []
         )
 
-        assert (
-            service.dispatch_pipeline_event(
-                conn_id,
-                ResponseGenerationDoneEvent(response_key=response_key, call_ids=["call_1"]),
-            )
-            == []
-        )
+        assert dispatch(ResponseGenerationDoneEvent(response_key=response_key, call_ids=["call_1"])) == []
         assert chat.buffer[-1].type == "function_call_output"
         assert len(st.pending_item_acks) == 1
         assert isinstance(text_prompt_queue.get_nowait(), GenerateResponseRequest)
 
         trailing_event = next(
             event
-            for event in service.dispatch_pipeline_event(
-                conn_id,
-                AssistantOutputEvent(response_key=response_key, text="One more detail."),
-            )
+            for event in dispatch(AssistantOutputEvent(response_key=response_key, text="One more detail."))
             if isinstance(event, ResponseAudioTranscriptDeltaEvent)
         )
         terminal_events = service.finish_response(conn_id, response_key=response_key)
@@ -673,7 +958,7 @@ class TestDeferConversationItemsDuringResponse:
         assert st.last_item_id == created.item.id
         assert [item.type for item in chat.buffer] == ["function_call", "message", "function_call_output"]
 
-    def test_cancel_rolls_back_provisional_call_before_flushing_deferred_output(self, service, conn_id):
+    def test_cancel_keeps_delivered_call_before_flushing_deferred_output(self, service, conn_id):
         st = service._state(conn_id)
         chat = st.runtime_config.chat
         user = chat.add_item(
@@ -716,20 +1001,24 @@ class TestDeferConversationItemsDuringResponse:
 
         events = service.finish_response(conn_id, status="cancelled", reason="client_cancelled")
 
+        # The client was already running the call, so its output still attaches.
         assert any(isinstance(event, ResponseDoneEvent) for event in events)
-        assert any(isinstance(event, RealtimeErrorEvent) for event in events), events
-        assert not any(isinstance(event, ConversationItemCreatedEvent) for event in events)
-        assert chat.buffer == [user]
+        assert not any(isinstance(event, RealtimeErrorEvent) for event in events), events
+        created = [event for event in events if isinstance(event, ConversationItemCreatedEvent)]
+        assert [event.item.type for event in created] == ["function_call_output"]
+        assert chat.buffer[0] == user
+        assert [item.type for item in chat.buffer] == ["message", "function_call", "function_call_output"]
         assert not chat.has_pending_tool_calls()
         assert chat._provisional_generations == {}
 
-        # response.done is now a safe boundary: an immediate follow-up does not
-        # see the cancelled call or get rejected as waiting for its output.
+        # response.done is a safe boundary: an immediate follow-up is not
+        # rejected as waiting for an output.
         next_response = service.handle_response_create(conn_id, ResponseCreateEvent(type="response.create"))
         assert isinstance(next_response, ResponseCreatedEvent)
 
-    def test_cancel_preserves_image_applied_for_prefetch(
+    def test_cancel_keeps_delivered_call_with_image_applied_for_prefetch(
         self,
+        dispatch,
         service,
         conn_id,
         text_prompt_queue,
@@ -778,13 +1067,7 @@ class TestDeferConversationItemsDuringResponse:
             )
             == []
         )
-        assert (
-            service.dispatch_pipeline_event(
-                conn_id,
-                ResponseGenerationDoneEvent(response_key=response_key, call_ids=[call.call_id]),
-            )
-            == []
-        )
+        assert dispatch(ResponseGenerationDoneEvent(response_key=response_key, call_ids=[call.call_id])) == []
         prefetch = text_prompt_queue.get_nowait()
         assert isinstance(prefetch, GenerateResponseRequest)
         assert chat.buffer[-1].type == "function_call_output"
@@ -797,17 +1080,20 @@ class TestDeferConversationItemsDuringResponse:
             response_key=response_key,
         )
 
-        assert any(isinstance(event, RealtimeErrorEvent) for event in events)
+        # The client already ran the call, so its output stays attached.
+        assert not any(isinstance(event, RealtimeErrorEvent) for event in events)
         created = [event for event in events if isinstance(event, ConversationItemCreatedEvent)]
-        assert len(created) == 1
+        assert [event.item.type for event in created] == ["message", "function_call_output"]
         assert created[0].item.id == "msg_client_camera_frame_cancelled"
         assert created[0].item.content[0].image_url == "data:image/jpeg;base64,abc"
-        assert chat.buffer == [user, created[0].item]
+        assert chat.buffer[0] == user
+        assert [item.type for item in chat.buffer] == ["message", "function_call", "message", "function_call_output"]
+        assert not chat.has_pending_tool_calls()
         assert st.pending_item_acks == []
         assert st.tool_followup_prefetch_request is None
         assert prefetch.response_key in st.closed_response_keys
 
-    def test_cancel_preserves_standalone_user_image(self, service, conn_id):
+    def test_cancel_preserves_standalone_user_image(self, dispatch, service, conn_id):
         st = service._state(conn_id)
         chat = st.runtime_config.chat
         user = chat.add_item(
@@ -830,10 +1116,7 @@ class TestDeferConversationItemsDuringResponse:
         st.current_response_id = "resp_cancelled"
         st.current_response_key = response_key
         st.pending_function_calls[0] = call
-        service.dispatch_pipeline_event(
-            conn_id,
-            ResponseGenerationDoneEvent(response_key=response_key, call_ids=[call.call_id]),
-        )
+        dispatch(ResponseGenerationDoneEvent(response_key=response_key, call_ids=[call.call_id]))
 
         assert (
             service.handle_conversation_item_create(
@@ -862,10 +1145,13 @@ class TestDeferConversationItemsDuringResponse:
         created = [event for event in events if isinstance(event, ConversationItemCreatedEvent)]
         assert len(created) == 1
         assert created[0].item.content[0].image_url == "data:image/jpeg;base64,user"
-        assert chat.buffer == [user, created[0].item]
+        # The delivered call stays, still waiting for its output.
+        assert chat.buffer == [user, call, created[0].item]
+        assert chat.has_pending_tool_calls()
 
-    def test_cancel_preserves_ordered_user_image_between_tool_outputs(
+    def test_cancel_keeps_delivered_calls_with_user_image_between_tool_outputs(
         self,
+        dispatch,
         service,
         conn_id,
         text_prompt_queue,
@@ -895,8 +1181,7 @@ class TestDeferConversationItemsDuringResponse:
         st.current_response_id = "resp_cancelled"
         st.current_response_key = response_key
         st.pending_function_calls = {index: call for index, call in enumerate(calls)}
-        service.dispatch_pipeline_event(
-            conn_id,
+        dispatch(
             ResponseGenerationDoneEvent(
                 response_key=response_key,
                 call_ids=[call.call_id for call in calls],
@@ -955,12 +1240,19 @@ class TestDeferConversationItemsDuringResponse:
         )
 
         created = [event for event in events if isinstance(event, ConversationItemCreatedEvent)]
-        errors = [event for event in events if isinstance(event, RealtimeErrorEvent)]
-        assert len(created) == 1
-        assert len(errors) == 2
-        assert created[0].item.id == "msg_ordinary_user_image"
-        assert created[0].item.content[0].image_url == "data:image/jpeg;base64,user"
-        assert chat.buffer == [user, created[0].item]
+        assert not any(isinstance(event, RealtimeErrorEvent) for event in events)
+        assert [event.item.type for event in created] == ["function_call_output", "message", "function_call_output"]
+        assert created[1].item.id == "msg_ordinary_user_image"
+        assert created[1].item.content[0].image_url == "data:image/jpeg;base64,user"
+        assert chat.buffer[0] == user
+        assert [item.type for item in chat.buffer] == [
+            "message",
+            "function_call",
+            "function_call",
+            "function_call_output",
+            "message",
+            "function_call_output",
+        ]
 
     def test_cancel_rolls_back_generated_call_not_yet_delivered_after_tts(self, service, conn_id):
         st = service._state(conn_id)
@@ -1009,12 +1301,14 @@ class TestDeferConversationItemsDuringResponse:
 class TestHandleAudioCommit:
     def test_commit_after_audio(self, service, conn_id):
         service._state(conn_id).audio_buffer_has_data = True
-        err = service.handle_audio_commit(conn_id)
+        chunks, err = service.handle_audio_commit(conn_id)
+        assert chunks == []
         assert err is None
         assert service._state(conn_id).audio_buffer_has_data is False
 
     def test_commit_empty_buffer(self, service, conn_id):
-        err = service.handle_audio_commit(conn_id)
+        chunks, err = service.handle_audio_commit(conn_id)
+        assert chunks == []
         assert isinstance(err, RealtimeErrorEvent)
         assert err.error.type == "input_audio_buffer_commit_empty"
 
@@ -1044,37 +1338,21 @@ class TestHandleResponseCreate:
 
     def test_standard_tool_followup_claims_internal_prefetch_after_response_done(
         self,
+        dispatch,
         service,
         conn_id,
         text_prompt_queue,
     ):
         st = service._state(conn_id)
         response_key = "response_origin"
-        call = RealtimeConversationItemFunctionCall(
-            type="function_call",
-            id="fc_lookup",
-            call_id="call_lookup",
-            name="lookup",
-            arguments="{}",
-        )
-        assert st.runtime_config.chat.add_provisional_generation_items(response_key, [call]) is not None
-        st.in_response = True
-        st.current_response_id = "resp_origin"
-        st.current_response_key = response_key
-        st.pending_function_calls = {0: call}
+        call = _start_lookup_response(st, response_key)
 
-        service.dispatch_pipeline_event(
-            conn_id,
-            ResponseGenerationDoneEvent(response_key=response_key, call_ids=[call.call_id]),
-        )
+        dispatch(ResponseGenerationDoneEvent(response_key=response_key, call_ids=[call.call_id]))
         assert text_prompt_queue.empty()
 
         created_items = service.handle_conversation_item_create(
             conn_id,
-            ConversationItemCreateEvent(
-                type="conversation.item.create",
-                item={"type": "function_call_output", "call_id": call.call_id, "output": "result"},
-            ),
+            _lookup_result(call.call_id),
         )
         assert created_items == []
         assert len(st.pending_item_acks) == 1
@@ -1109,6 +1387,7 @@ class TestHandleResponseCreate:
 
     def test_image_tool_followup_prefetches_with_standard_conversation_items(
         self,
+        dispatch,
         service,
         conn_id,
         text_prompt_queue,
@@ -1129,10 +1408,7 @@ class TestHandleResponseCreate:
         st.pending_function_calls = {0: call}
         st.last_item_id = call.id
 
-        service.dispatch_pipeline_event(
-            conn_id,
-            ResponseGenerationDoneEvent(response_key=response_key, call_ids=[call.call_id]),
-        )
+        dispatch(ResponseGenerationDoneEvent(response_key=response_key, call_ids=[call.call_id]))
         image_events = service.handle_conversation_item_create(
             conn_id,
             ConversationItemCreateEvent(
@@ -1205,13 +1481,7 @@ class TestHandleResponseCreate:
         )
         st.runtime_config.chat.add_item(image)
         assert image.id is not None
-        transaction = ResponsePrefetchTransaction()
-        prefetch = GenerateResponseRequest(
-            runtime_config=st.runtime_config,
-            prefetch_transaction=transaction,
-        )
-        st.tool_followup_prefetch_request = prefetch
-        st.tool_followup_prefetch_origin_response_key = "response_origin"
+        transaction, prefetch = _pending_prefetch(st)
         st.mark_response_pending(prefetch.response_key)
         transaction.complete(lambda: st.runtime_config.chat.strip_images({image.id}))
 
@@ -1229,13 +1499,7 @@ class TestHandleResponseCreate:
 
     def test_prefetch_abort_failure_still_clears_response_state(self, service, conn_id):
         st = service._state(conn_id)
-        transaction = ResponsePrefetchTransaction()
-        prefetch = GenerateResponseRequest(
-            runtime_config=st.runtime_config,
-            prefetch_transaction=transaction,
-        )
-        st.tool_followup_prefetch_request = prefetch
-        st.tool_followup_prefetch_origin_response_key = "response_origin"
+        transaction, prefetch = _pending_prefetch(st)
         st.mark_response_pending(prefetch.response_key)
 
         def fail_to_close() -> None:
@@ -1256,14 +1520,9 @@ class TestHandleResponseCreate:
         conn_id,
         text_prompt_queue,
     ):
+        _seed_tool_latency(service, conn_id)
         st = service._state(conn_id)
-        transaction = ResponsePrefetchTransaction()
-        prefetch = GenerateResponseRequest(
-            runtime_config=st.runtime_config,
-            prefetch_transaction=transaction,
-        )
-        st.tool_followup_prefetch_request = prefetch
-        st.tool_followup_prefetch_origin_response_key = "response_origin"
+        transaction, prefetch = _pending_prefetch(st)
         st.generation_done_tool_calls["response_origin"] = {"call_1"}
         st.mark_response_pending(prefetch.response_key)
 
@@ -1286,20 +1545,22 @@ class TestHandleResponseCreate:
         assert replacement.response_key != prefetch.response_key
         assert st.current_response_key == replacement.response_key
 
+        timing = _finish_latency(service, conn_id, replacement)
+        assert timing["llm_total_s"] == 1.5
+        assert timing["llm_rounds"] == 2
+
     @pytest.mark.parametrize("origin_active", [True, False])
     def test_failed_unclaimed_prefetch_is_discarded_before_standard_create(
         self,
+        dispatch,
         service,
         conn_id,
         text_prompt_queue,
         origin_active,
     ):
+        _seed_tool_latency(service, conn_id, origin_active=origin_active)
         st = service._state(conn_id)
         origin_key = "response_origin"
-        if origin_active:
-            st.in_response = True
-            st.current_response_id = "resp_origin"
-            st.current_response_key = origin_key
         st.generation_done_tool_calls[origin_key] = {"call_1"}
         prefetch = GenerateResponseRequest(
             runtime_config=st.runtime_config,
@@ -1309,8 +1570,12 @@ class TestHandleResponseCreate:
         st.tool_followup_prefetch_origin_response_key = origin_key
         st.mark_response_pending(prefetch.response_key)
 
-        events = service.dispatch_pipeline_event(
-            conn_id,
+        service.bind_response_latency_tracker(conn_id, prefetch.response_key, turn_id="turn_1", turn_revision=0)
+        hidden_tracker = service.turn_latency_store.get_response(prefetch.response_key)
+        hidden_tracker.start_llm()
+        hidden_tracker.record_llm(0.2)
+
+        events = dispatch(
             ResponseGenerationDoneEvent(
                 response_key=prefetch.response_key,
                 succeeded=False,
@@ -1332,20 +1597,19 @@ class TestHandleResponseCreate:
         assert isinstance(replacement, GenerateResponseRequest)
         assert replacement.response_key != prefetch.response_key
 
+        timing = _finish_latency(service, conn_id, replacement)
+        assert timing["llm_total_s"] == 1.5
+        assert timing["llm_rounds"] == 2
+
     def test_discarded_prefetch_transaction_forces_immediate_create_fallback(
         self,
         service,
         conn_id,
         text_prompt_queue,
     ):
+        _seed_tool_latency(service, conn_id)
         st = service._state(conn_id)
-        transaction = ResponsePrefetchTransaction()
-        prefetch = GenerateResponseRequest(
-            runtime_config=st.runtime_config,
-            prefetch_transaction=transaction,
-        )
-        st.tool_followup_prefetch_request = prefetch
-        st.tool_followup_prefetch_origin_response_key = "response_origin"
+        transaction, prefetch = _pending_prefetch(st)
         st.generation_done_tool_calls["response_origin"] = {"call_1"}
         st.mark_response_pending(prefetch.response_key)
         transaction.discard()
@@ -1358,10 +1622,14 @@ class TestHandleResponseCreate:
         assert replacement.response_key != prefetch.response_key
         assert st.tool_followup_prefetch_request is None
         assert prefetch.response_key in st.closed_response_keys
-        assert prefetch.response_key in st.closed_response_keys
+
+        timing = _finish_latency(service, conn_id, replacement)
+        assert timing["llm_total_s"] == 1.5
+        assert timing["llm_rounds"] == 2
 
     def test_prefetched_followup_preserves_logical_done_for_a_second_tool_round(
         self,
+        dispatch,
         service,
         conn_id,
         text_prompt_queue,
@@ -1380,10 +1648,7 @@ class TestHandleResponseCreate:
         st.current_response_id = "resp_origin"
         st.current_response_key = origin_key
         st.pending_function_calls = {0: first_call}
-        service.dispatch_pipeline_event(
-            conn_id,
-            ResponseGenerationDoneEvent(response_key=origin_key, call_ids=[first_call.call_id]),
-        )
+        dispatch(ResponseGenerationDoneEvent(response_key=origin_key, call_ids=[first_call.call_id]))
         service.handle_conversation_item_create(
             conn_id,
             ConversationItemCreateEvent(
@@ -1406,8 +1671,7 @@ class TestHandleResponseCreate:
             is not None
         )
         assert (
-            service.dispatch_pipeline_event(
-                conn_id,
+            dispatch(
                 ResponseGenerationDoneEvent(
                     response_key=first_prefetch.response_key,
                     call_ids=[second_call.call_id],
@@ -1423,8 +1687,7 @@ class TestHandleResponseCreate:
             service.handle_response_create(conn_id, ResponseCreateEvent(type="response.create")),
             ResponseCreatedEvent,
         )
-        service.dispatch_pipeline_event(
-            conn_id,
+        dispatch(
             AssistantOutputEvent(
                 response_key=first_prefetch.response_key,
                 tools=[
@@ -1461,24 +1724,14 @@ class TestHandleResponseCreate:
 
     def test_late_generation_done_starts_prefetch_after_response_done(
         self,
+        dispatch,
         service,
         conn_id,
         text_prompt_queue,
     ):
         st = service._state(conn_id)
         response_key = "response_origin"
-        call = RealtimeConversationItemFunctionCall(
-            type="function_call",
-            id="fc_lookup",
-            call_id="call_lookup",
-            name="lookup",
-            arguments="{}",
-        )
-        assert st.runtime_config.chat.add_provisional_generation_items(response_key, [call]) is not None
-        st.in_response = True
-        st.current_response_id = "resp_origin"
-        st.current_response_key = response_key
-        st.pending_function_calls = {0: call}
+        call = _start_lookup_response(st, response_key)
 
         service.finish_response(conn_id, response_key=response_key)
         assert response_key in st.closed_response_keys
@@ -1486,17 +1739,11 @@ class TestHandleResponseCreate:
 
         service.handle_conversation_item_create(
             conn_id,
-            ConversationItemCreateEvent(
-                type="conversation.item.create",
-                item={"type": "function_call_output", "call_id": call.call_id, "output": "result"},
-            ),
+            _lookup_result(call.call_id),
         )
         assert text_prompt_queue.empty()
 
-        service.dispatch_pipeline_event(
-            conn_id,
-            ResponseGenerationDoneEvent(response_key=response_key, call_ids=[call.call_id]),
-        )
+        dispatch(ResponseGenerationDoneEvent(response_key=response_key, call_ids=[call.call_id]))
 
         prefetch = text_prompt_queue.get_nowait()
         assert isinstance(prefetch, GenerateResponseRequest)
@@ -1505,33 +1752,20 @@ class TestHandleResponseCreate:
 
     def test_late_generation_done_cannot_duplicate_an_already_started_followup(
         self,
+        dispatch,
         service,
         conn_id,
         text_prompt_queue,
     ):
         st = service._state(conn_id)
         response_key = "response_origin"
-        call = RealtimeConversationItemFunctionCall(
-            type="function_call",
-            id="fc_lookup",
-            call_id="call_lookup",
-            name="lookup",
-            arguments="{}",
-        )
-        assert st.runtime_config.chat.add_provisional_generation_items(response_key, [call]) is not None
-        st.in_response = True
-        st.current_response_id = "resp_origin"
-        st.current_response_key = response_key
-        st.pending_function_calls = {0: call}
+        call = _start_lookup_response(st, response_key)
 
         service.finish_response(conn_id, response_key=response_key)
         assert response_key in st.completed_tool_response_keys
         service.handle_conversation_item_create(
             conn_id,
-            ConversationItemCreateEvent(
-                type="conversation.item.create",
-                item={"type": "function_call_output", "call_id": call.call_id, "output": "result"},
-            ),
+            _lookup_result(call.call_id),
         )
 
         created = service.handle_response_create(conn_id, ResponseCreateEvent(type="response.create"))
@@ -1551,10 +1785,7 @@ class TestHandleResponseCreate:
         assert service.handle_conversation_item_create(conn_id, deferred) == []
         assert len(st.deferred_items) == 1
 
-        late_events = service.dispatch_pipeline_event(
-            conn_id,
-            ResponseGenerationDoneEvent(response_key=response_key, call_ids=[call.call_id]),
-        )
+        late_events = dispatch(ResponseGenerationDoneEvent(response_key=response_key, call_ids=[call.call_id]))
 
         assert late_events == []
         assert text_prompt_queue.empty()
@@ -1564,44 +1795,20 @@ class TestHandleResponseCreate:
 
     def test_response_override_discards_incompatible_prefetch_and_generates_normally(
         self,
+        dispatch,
         service,
         conn_id,
         text_prompt_queue,
     ):
         st = service._state(conn_id)
         origin_key = "response_origin"
-        call = RealtimeConversationItemFunctionCall(
-            type="function_call",
-            id="fc_lookup",
-            call_id="call_lookup",
-            name="lookup",
-            arguments="{}",
-        )
-        assert st.runtime_config.chat.add_provisional_generation_items(origin_key, [call]) is not None
-        st.in_response = True
-        st.current_response_id = "resp_origin"
-        st.current_response_key = origin_key
-        st.pending_function_calls = {0: call}
-        service.dispatch_pipeline_event(
-            conn_id,
-            ResponseGenerationDoneEvent(response_key=origin_key, call_ids=[call.call_id]),
-        )
+        call = _start_lookup_response(st, origin_key)
+        dispatch(ResponseGenerationDoneEvent(response_key=origin_key, call_ids=[call.call_id]))
         service.handle_conversation_item_create(
             conn_id,
-            ConversationItemCreateEvent(
-                type="conversation.item.create",
-                item={"type": "function_call_output", "call_id": call.call_id, "output": "result"},
-            ),
+            _lookup_result(call.call_id),
         )
         prefetch = text_prompt_queue.get_nowait()
-        nested_call = RealtimeConversationItemFunctionCall(
-            type="function_call",
-            id="fc_nested",
-            call_id="call_nested",
-            name="nested",
-            arguments="{}",
-        )
-        assert st.runtime_config.chat.add_provisional_generation_items(prefetch.response_key, [nested_call]) is not None
         service.finish_response(conn_id, response_key=origin_key)
 
         created = service.handle_response_create(
@@ -1629,13 +1836,7 @@ class TestHandleResponseCreate:
         conn_id,
     ):
         st = service._state(conn_id)
-        transaction = ResponsePrefetchTransaction()
-        prefetch = GenerateResponseRequest(
-            runtime_config=st.runtime_config,
-            prefetch_transaction=transaction,
-        )
-        st.tool_followup_prefetch_request = prefetch
-        st.tool_followup_prefetch_origin_response_key = "response_origin"
+        transaction, prefetch = _pending_prefetch(st)
         st.mark_response_pending(prefetch.response_key)
 
         rejected = service.handle_response_create(
@@ -1667,6 +1868,7 @@ class TestHandleResponseCreate:
 
     def test_context_change_restarts_unclaimed_tool_followup_prefetch(
         self,
+        dispatch,
         service,
         conn_id,
         text_prompt_queue,
@@ -1680,16 +1882,10 @@ class TestHandleResponseCreate:
             arguments="{}",
         )
         assert st.runtime_config.chat.add_provisional_generation_items("response_origin", [call]) is not None
-        service.dispatch_pipeline_event(
-            conn_id,
-            ResponseGenerationDoneEvent(response_key="response_origin", call_ids=[call.call_id]),
-        )
+        dispatch(ResponseGenerationDoneEvent(response_key="response_origin", call_ids=[call.call_id]))
         service.handle_conversation_item_create(
             conn_id,
-            ConversationItemCreateEvent(
-                type="conversation.item.create",
-                item={"type": "function_call_output", "call_id": call.call_id, "output": "result"},
-            ),
+            _lookup_result(call.call_id),
         )
         prefetch = text_prompt_queue.get_nowait()
         assert st.tool_followup_prefetch_request is prefetch
@@ -1715,11 +1911,8 @@ class TestHandleResponseCreate:
         assert prefetch.response_key not in st.generation_done_tool_calls
         assert st.response_pending is True
 
-    def test_response_create_while_implicit_response_pending(self, service, conn_id, text_prompt_queue):
-        service.dispatch_pipeline_event(
-            conn_id,
-            TranscriptionCompletedEvent(transcript="implicit request"),
-        )
+    def test_response_create_while_implicit_response_pending(self, dispatch, service, conn_id, text_prompt_queue):
+        dispatch(TranscriptionCompletedEvent(transcript="implicit request"))
         queued = text_prompt_queue.get_nowait()
         assert isinstance(queued, GenerateResponseRequest)
         assert service._state(conn_id).response_pending is True
@@ -1732,12 +1925,11 @@ class TestHandleResponseCreate:
         assert service._state(conn_id).response_pending is True
         assert text_prompt_queue.empty()
 
-    def test_finishing_active_response_preserves_next_implicit_pending_key(self, service, conn_id, text_prompt_queue):
+    def test_finishing_active_response_preserves_next_implicit_pending_key(
+        self, dispatch, service, conn_id, text_prompt_queue
+    ):
         service.response._ensure_response(conn_id, "response_a")
-        service.dispatch_pipeline_event(
-            conn_id,
-            TranscriptionCompletedEvent(transcript="queued response B"),
-        )
+        dispatch(TranscriptionCompletedEvent(transcript="queued response B"))
         request_b = text_prompt_queue.get_nowait()
         assert isinstance(request_b, GenerateResponseRequest)
         assert service._state(conn_id).pending_response_keys == {request_b.response_key}
@@ -1778,9 +1970,14 @@ class TestHandleResponseCreate:
         assert req.runtime_config.session == runtime_config.session
         assert req.runtime_config.session is not runtime_config.session
 
-    def test_response_create_preserves_latest_user_turn_timing(self, service, conn_id, text_prompt_queue):
-        service.dispatch_pipeline_event(
-            conn_id,
+    def test_response_create_preserves_ownership_without_reusing_answered_speech_timing(
+        self, dispatch, service, conn_id, text_prompt_queue
+    ):
+        service.speculative_turns = SpeculativeTurnTracker()
+        service.speculative_turns.start_turn()
+        reopen(service.speculative_turns)
+        reopen(service.speculative_turns, "turn_1", 1)
+        dispatch(
             TranscriptionCompletedEvent(
                 transcript="hello",
                 language_code="en",
@@ -1804,7 +2001,92 @@ class TestHandleResponseCreate:
         assert isinstance(followup_req, GenerateResponseRequest)
         assert followup_req.turn_id == "turn_1"
         assert followup_req.turn_revision == 2
-        assert followup_req.speech_stopped_at_s == 123.0
+        assert followup_req.speech_stopped_at_s is None
+
+    @pytest.mark.parametrize(
+        "new_input",
+        ["none", "conversation_item", "response_input"],
+    )
+    def test_response_create_uses_current_language_without_reusing_speech_timing(
+        self, dispatch, service, conn_id, runtime_config, text_prompt_queue, new_input
+    ):
+        def select_language(language):
+            return service.handle_session_update(
+                conn_id,
+                SessionUpdateEvent.model_validate(
+                    {
+                        "type": "session.update",
+                        "session": {"type": "realtime", "audio": {"input": {"transcription": {"language": language}}}},
+                    }
+                ),
+            )
+
+        service.speculative_turns = SpeculativeTurnTracker()
+        service.speculative_turns.start_turn()
+        reopen(service.speculative_turns)
+        reopen(service.speculative_turns, "turn_1", 1)
+        assert select_language("es") is None
+        dispatch(
+            TranscriptionCompletedEvent(
+                transcript="Hola.",
+                language_code="es",
+                turn_id="turn_1",
+                turn_revision=2,
+                speech_stopped_at_s=123.0,
+            ),
+        )
+        spoken_request = text_prompt_queue.get_nowait()
+        service.response._ensure_response(conn_id, spoken_request.response_key)
+        service.response._end_response(conn_id)
+
+        assert select_language("de") is None
+        assert service.build_session_updated(conn_id).session.audio.input.transcription.language == "de"
+        if new_input == "conversation_item":
+            created = service.handle_conversation_item_create(
+                conn_id,
+                ConversationItemCreateEvent.model_validate(
+                    {
+                        "type": "conversation.item.create",
+                        "item": {
+                            "id": "msg_new_text",
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": "Please continue."}],
+                        },
+                    }
+                ),
+            )
+            assert len(created) == 1 and isinstance(created[0], ConversationItemCreatedEvent)
+
+        create_event = ResponseCreateEvent(
+            type="response.create",
+            response={"input": [self._user_input("Please continue.")]} if new_input == "response_input" else None,
+        )
+        response = service.handle_response_create(conn_id, create_event)
+        assert isinstance(response, ResponseCreatedEvent)
+        request = text_prompt_queue.get_nowait()
+        # Keep generation ownership for the unchanged input, but a completed
+        # speech answer cannot lend its E2E anchor to an independent create.
+        expected = ("turn_1", 2, None) if new_input == "none" else (None, None, None)
+        assert (request.turn_id, request.turn_revision, request.speech_stopped_at_s) == expected
+
+        processor = LMOutputProcessor.__new__(LMOutputProcessor)
+        processor.setup()
+        outputs = list(
+            processor.process(
+                LLMResponseChunk(
+                    text="Here is the answer.",
+                    language_code="es",
+                    runtime_config=request.runtime_config,
+                    turn_id=request.turn_id,
+                    turn_revision=request.turn_revision,
+                    response_key=request.response_key,
+                )
+            )
+        )
+        tts_input = next(item for item in outputs if isinstance(item, TTSInput))
+        assert tts_input.selected_language == "de"
+        assert tts_input.tts_language_code == "de"
 
     def test_response_create_rejects_complex_tool_choice(self, service, conn_id, runtime_config):
         evt = ResponseCreateEvent(
@@ -1866,7 +2148,7 @@ class TestHandleResponseCreate:
         assert "call_bogus" in result.error.message
         assert service._state(conn_id).in_response is False
 
-    def test_response_create_rejects_unresolved_function_call(self, service, conn_id, text_prompt_queue):
+    def test_response_create_proceeds_while_a_function_call_is_running(self, service, conn_id, text_prompt_queue):
         chat = service._state(conn_id).runtime_config.chat
         chat.add_ordered_function_call(
             RealtimeConversationItemFunctionCall(
@@ -1879,12 +2161,13 @@ class TestHandleResponseCreate:
 
         result = service.handle_response_create(conn_id, ResponseCreateEvent(type="response.create"))
 
-        assert isinstance(result, RealtimeErrorEvent)
-        assert result.error.type == "function_call_output_pending"
-        assert service._state(conn_id).in_response is False
-        assert text_prompt_queue.empty()
+        assert isinstance(result, ResponseCreatedEvent)
+        assert chat.has_pending_tool_calls()
+        assert isinstance(text_prompt_queue.get_nowait(), GenerateResponseRequest)
 
-    def test_rejected_response_input_does_not_mutate_chat(self, service, conn_id, text_prompt_queue):
+    def test_response_create_accepts_user_input_while_a_function_call_is_running(
+        self, service, conn_id, text_prompt_queue
+    ):
         chat = service._state(conn_id).runtime_config.chat
         chat.add_ordered_function_call(
             RealtimeConversationItemFunctionCall(
@@ -1896,16 +2179,15 @@ class TestHandleResponseCreate:
         )
         event = ResponseCreateEvent(
             type="response.create",
-            response={"input": [self._user_input("must not survive rejection")]},
+            response={"input": [self._user_input("an unrelated question")]},
         )
 
         result = service.handle_response_create(conn_id, event)
 
-        assert isinstance(result, RealtimeErrorEvent)
-        assert result.error.type == "function_call_output_pending"
-        assert [item.type for item in chat.buffer] == ["function_call"]
+        assert isinstance(result, ResponseCreatedEvent)
+        assert [item.type for item in chat.buffer] == ["function_call", "message"]
         assert chat.has_pending_tool_calls()
-        assert text_prompt_queue.empty()
+        assert isinstance(text_prompt_queue.get_nowait(), GenerateResponseRequest)
 
     def test_partially_resolved_response_input_does_not_mutate_chat(self, service, conn_id, text_prompt_queue):
         chat = service._state(conn_id).runtime_config.chat
@@ -2032,9 +2314,8 @@ class TestHandleResponseCreate:
         assert isinstance(result, ResponseCreatedEvent)
         assert len(chat.buffer) == 1  # in-band input is threaded into the conversation
 
-    def test_response_create_out_of_band_carries_null_turn(self, service, conn_id, text_prompt_queue):
-        service.dispatch_pipeline_event(
-            conn_id,
+    def test_response_create_out_of_band_carries_null_turn(self, dispatch, service, conn_id, text_prompt_queue):
+        dispatch(
             TranscriptionCompletedEvent(
                 transcript="hello",
                 language_code="en",
@@ -2047,6 +2328,11 @@ class TestHandleResponseCreate:
         service.response._ensure_response(conn_id, initial_req.response_key)
         service.response._end_response(conn_id)
 
+        _seed_tool_latency(service, conn_id)
+        st = service._state(conn_id)
+        st.generation_done_tool_calls["response_origin"] = {"call_1"}
+        assert service.response.maybe_start_tool_followup_prefetch(conn_id)
+        prefetch = text_prompt_queue.get_nowait()
         result = service.handle_response_create(
             conn_id, ResponseCreateEvent(type="response.create", response={"conversation": "none"})
         )
@@ -2056,6 +2342,14 @@ class TestHandleResponseCreate:
         assert req.turn_id is None
         assert req.turn_revision is None
         assert req.speech_stopped_at_s is None
+        assert prefetch.response_key in st.closed_response_keys
+        assert service.turn_latency_store.get_response(req.response_key) is None
+
+        service.finish_response(conn_id, response_key=req.response_key)
+        service.handle_response_create(conn_id, ResponseCreateEvent(type="response.create"))
+        timing = _finish_latency(service, conn_id, text_prompt_queue.get_nowait())
+        assert timing["llm_total_s"] == 1.5
+        assert timing["llm_rounds"] == 2
 
     def test_response_create_out_of_band_reports_null_conversation_id(self, service, conn_id):
         result = service.handle_response_create(
@@ -2069,6 +2363,7 @@ class TestHandleResponseCreate:
     @pytest.mark.parametrize("logical_done_before_response_done", [True, False])
     def test_out_of_band_tool_completion_never_starts_followup_prefetch(
         self,
+        dispatch,
         service,
         conn_id,
         text_prompt_queue,
@@ -2092,10 +2387,7 @@ class TestHandleResponseCreate:
 
         if not logical_done_before_response_done:
             service.finish_response(conn_id, response_key=request.response_key)
-        events = service.dispatch_pipeline_event(
-            conn_id,
-            ResponseGenerationDoneEvent(response_key=request.response_key, call_ids=[call.call_id]),
-        )
+        events = dispatch(ResponseGenerationDoneEvent(response_key=request.response_key, call_ids=[call.call_id]))
 
         assert events == []
         assert text_prompt_queue.empty()
@@ -2181,16 +2473,19 @@ class TestEncodeAudioChunk:
     def test_first_chunk_emits_response_created_and_delta(self, service, conn_id):
         audio = _pcm_bytes(256)
         events = service.encode_audio_chunk(conn_id, audio)
-        assert len(events) == 2
+        assert len(events) == 4
         assert isinstance(events[0], ResponseCreatedEvent)
         resp = events[0].response
         assert resp.status == "in_progress"
         assert resp.object == "realtime.response"
         assert resp.conversation_id is not None
-        assert isinstance(events[1], ResponseAudioDeltaEvent)
-        assert events[1].content_index == 0
-        assert events[1].output_index == 0
-        assert events[1].delta == base64.b64encode(audio).decode("ascii")
+        assert isinstance(events[1], ResponseOutputItemAddedEvent)
+        assert isinstance(events[2], ResponseContentPartAddedEvent)
+        assert events[2].part.type == "audio"
+        assert isinstance(events[3], ResponseAudioDeltaEvent)
+        assert events[3].content_index == 0
+        assert events[3].output_index == 0
+        assert events[3].delta == base64.b64encode(audio).decode("ascii")
 
     def test_subsequent_chunks_keep_content_index(self, service, conn_id):
         service.encode_audio_chunk(conn_id, _pcm_bytes(256))  # first
@@ -2198,6 +2493,59 @@ class TestEncodeAudioChunk:
         assert len(events) == 1
         assert isinstance(events[0], ResponseAudioDeltaEvent)
         assert events[0].content_index == 0
+
+    def test_24khz_output_resampling_is_continuous_across_chunks(self, service, conn_id):
+        service.handle_session_update(
+            conn_id,
+            SessionUpdateEvent(
+                type="session.update",
+                session={
+                    "type": "realtime",
+                    "audio": {"output": {"format": {"type": "audio/pcm", "rate": 24000}}},
+                },
+            ),
+        )
+        samples = np.round(np.sin(np.arange(4096) * 2 * np.pi * 997 / 16000) * 12000).astype("<i2")
+
+        deltas = []
+        for chunk in np.array_split(samples, 8):
+            deltas.extend(
+                event.delta
+                for event in service.encode_audio_chunk(conn_id, chunk.tobytes())
+                if isinstance(event, ResponseAudioDeltaEvent)
+            )
+        deltas.extend(
+            event.delta for event in service.finish_response(conn_id) if isinstance(event, ResponseAudioDeltaEvent)
+        )
+        chunked = b"".join(base64.b64decode(delta) for delta in deltas)
+
+        single_events = service.encode_audio_chunk(conn_id, samples.tobytes()) + service.finish_response(conn_id)
+        single = b"".join(
+            base64.b64decode(event.delta) for event in single_events if isinstance(event, ResponseAudioDeltaEvent)
+        )
+
+        assert chunked == single
+        assert len(chunked) == 4096 * 3
+
+    def test_output_resampler_is_released_when_response_finishes(self, service, conn_id):
+        service.handle_session_update(
+            conn_id,
+            SessionUpdateEvent(
+                type="session.update",
+                session={
+                    "type": "realtime",
+                    "audio": {"output": {"format": {"type": "audio/pcm", "rate": 24000}}},
+                },
+            ),
+        )
+        service.encode_audio_chunk(conn_id, _pcm_bytes(512))
+        state = service._state(conn_id)
+        assert state.output_audio_resampler is not None
+
+        service.finish_response(conn_id)
+
+        assert state.output_audio_resampler is None
+        assert state.output_audio_resampler_key is None
 
     def test_response_created_includes_metadata(self, service, conn_id):
         from openai.types.realtime.realtime_response_create_params import RealtimeResponseCreateParams
@@ -2216,6 +2564,118 @@ class TestEncodeAudioChunk:
 
 
 class TestFinishAudioResponse:
+    @pytest.mark.parametrize(
+        "status,empty,out_of_band",
+        [
+            ("completed", False, False),
+            ("completed", True, False),
+            ("cancelled", False, False),
+            ("incomplete", False, False),
+            ("failed", False, False),
+            ("completed", False, True),
+        ],
+    )
+    def test_tool_followup_checks_completed_model_input(
+        self, dispatch, service, conn_id, text_prompt_queue, status, empty, out_of_band
+    ):
+        from speech_to_speech.api.openai_realtime.tool_followup import (
+            TOOL_FOLLOWUP_ACK_LIMIT,
+            TOOL_FOLLOWUP_COVERED,
+            TOOL_FOLLOWUP_METADATA_KEY,
+            TOOL_INPUT_METADATA_KEY,
+        )
+        from speech_to_speech.pipeline.messages import AssistantTextPart
+
+        st = service._state(conn_id)
+        call = RealtimeConversationItemFunctionCall(
+            type="function_call", call_id="call_1", name="lookup", arguments="{}"
+        )
+        st.runtime_config.chat.add_item(call)
+        service.handle_conversation_item_create(
+            conn_id,
+            ConversationItemCreateEvent(
+                type="conversation.item.create",
+                item={"type": "function_call_output", "call_id": "call_1", "output": "flights"},
+            ),
+        )
+        created = service.handle_response_create(
+            conn_id,
+            ResponseCreateEvent(
+                type="response.create",
+                response={
+                    "metadata": {TOOL_INPUT_METADATA_KEY: '["forged"]'},
+                    "conversation": "none" if out_of_band else "auto",
+                },
+            ),
+        )
+        assert TOOL_INPUT_METADATA_KEY not in (created.response.metadata or {})
+        request = text_prompt_queue.get_nowait()
+        if not empty:
+            dispatch(
+                AssistantOutputEvent(
+                    response_key=request.response_key,
+                    parts=[AssistantTextPart(text="Flights are ready.")],
+                ),
+            )
+        dispatch(
+            AssistantResponseDoneEvent(
+                response_key=request.response_key,
+                input_tool_call_ids=["call_1"],
+            ),
+        )
+        if status == "completed" and not empty and not out_of_band:
+            # Acknowledgements stay bounded even when history no longer retains them.
+            st.answered_tool_call_ids = {f"old_{i}": None for i in range(TOOL_FOLLOWUP_ACK_LIMIT)}
+        terminal = service.finish_response(conn_id, status=status, response_key=request.response_key)
+        done = next(event for event in terminal if isinstance(event, ResponseDoneEvent))
+        assert (done.response.metadata or {}).get(TOOL_INPUT_METADATA_KEY) == (
+            '["call_1"]' if status == "completed" and not out_of_band else None
+        )
+        followup = ResponseCreateEvent(
+            type="response.create",
+            response={
+                "metadata": {TOOL_FOLLOWUP_METADATA_KEY: '["call_1"]'},
+            },
+        )
+        result = service.handle_response_create(conn_id, followup)
+        if status == "completed" and not empty and not out_of_band:
+            # The client create may arrive only after the answer finished.
+            assert result.error.type == TOOL_FOLLOWUP_COVERED
+            assert len(st.answered_tool_call_ids) == TOOL_FOLLOWUP_ACK_LIMIT
+            assert "old_0" not in st.answered_tool_call_ids
+            assert "call_1" in st.answered_tool_call_ids
+            assert text_prompt_queue.empty()
+            # Explicit requests remain valid even when they repeat context.
+            assert isinstance(
+                service.handle_response_create(conn_id, ResponseCreateEvent(type="response.create")),
+                ResponseCreatedEvent,
+            )
+        else:
+            assert isinstance(result, ResponseCreatedEvent)
+        request = text_prompt_queue.get_nowait()
+        service.finish_response(conn_id, response_key=request.response_key)
+
+    def test_tool_followup_waits_for_open_input(self, service, conn_id, text_prompt_queue):
+        from speech_to_speech.api.openai_realtime.tool_followup import (
+            TOOL_FOLLOWUP_METADATA_KEY,
+            TOOL_FOLLOWUP_WAIT,
+        )
+
+        # A create sent before speech_started can reach the server during speech.
+        service.speculative_turns = SpeculativeTurnTracker()
+        turn_id, revision = service.speculative_turns.start_turn()
+        followup = ResponseCreateEvent(
+            type="response.create",
+            response={"metadata": {TOOL_FOLLOWUP_METADATA_KEY: '["not_yet_answered"]'}},
+        )
+        result = service.handle_response_create(conn_id, followup)
+        assert result.error.type == TOOL_FOLLOWUP_WAIT
+        assert text_prompt_queue.empty()
+        service.speculative_turns.segment_finalized(100)
+        assert service.speculative_turns.wait_for_gate(turn_id, revision, commit=True)
+        service.speculative_turns.close(turn_id, revision)
+        assert isinstance(service.handle_response_create(conn_id, followup), ResponseCreatedEvent)
+
     def test_finish_without_audio_emits_only_response_done(self, service, conn_id):
         service.response._ensure_response(conn_id)
         events = service.finish_response(conn_id)
@@ -2242,6 +2702,144 @@ class TestFinishAudioResponse:
         done = events[-1]
         assert done.response.status == "cancelled"
         assert done.response.status_details.reason == "turn_detected"
+
+    @pytest.mark.parametrize("status", ["completed", "cancelled", "failed", "incomplete"])
+    def test_terminal_response_includes_raw_turn_latency_metadata(self, service, conn_id, status):
+        from openai.types.realtime.realtime_response_create_params import RealtimeResponseCreateParams
+
+        response_key = "response-key"
+        service._state(conn_id).current_response_params = RealtimeResponseCreateParams(
+            metadata={"client-key": "client-value", TURN_LATENCY_METADATA_KEY: "client-value-must-not-win"},
+        )
+        service.response._ensure_response(conn_id, response_key)
+        tracker = service.turn_latency_store.get_or_create_response(
+            response_key,
+            turn_id="turn_3",
+            turn_revision=2,
+            session_id=conn_id,
+        )
+        tracker.record_stt(0.181284123)
+        tracker.record_llm_ttft(0.108531234)
+        tracker.start_llm()
+        tracker.record_llm(1.241907456)
+        tracker.record_tts_ttfa(0.121775789)
+        tracker.record_e2e(1.613482987)
+        tracker.record_mlx_lock_wait(0.003456789)
+
+        events = service.finish_response(conn_id, status=status, response_key=response_key)
+
+        done = next(event for event in events if isinstance(event, ResponseDoneEvent))
+        assert done.response.metadata["client-key"] == "client-value"
+        assert json.loads(done.response.metadata[TURN_LATENCY_METADATA_KEY]) == {
+            "version": 2,
+            "source": None,
+            "turn_id": "turn_3",
+            "turn_revision": 2,
+            "response_key": response_key,
+            "stt_s": 0.181284123,
+            "llm_s": 1.241907456,
+            "llm_first_tts_s": None,
+            "llm_total_s": 1.241907456,
+            "llm_rounds": 1,
+            "tts_ttfa_s": 0.121775789,
+            "e2e_s": 1.613482987,
+            "vad_decision_s": None,
+            "smart_status": None,
+            "hold_s": None,
+            "status": status,
+        }
+
+    @pytest.mark.parametrize("client_count,reserved", [(15, False), (16, False), (15, True)])
+    def test_terminal_latency_respects_metadata_capacity(self, dispatch, service, conn_id, client_count, reserved):
+        metadata = {f"client-{index}": "value" for index in range(client_count)}
+        if reserved:
+            metadata[TURN_LATENCY_METADATA_KEY] = "client-value-must-not-win"
+        service.speculative_turns = SpeculativeTurnTracker()
+        service.speculative_turns.start_turn()
+        reopen(service.speculative_turns)
+        dispatch(TranscriptionCompletedEvent(transcript="Hello", turn_id="turn_1", turn_revision=1))
+        service.close_pending_responses(conn_id)
+        created = service.handle_response_create(
+            conn_id, ResponseCreateEvent(type="response.create", response={"metadata": metadata})
+        )
+        assert created.response.metadata == metadata
+
+        events = service.finish_response(conn_id)
+        done = next(event for event in events if isinstance(event, ResponseDoneEvent))
+        wire_metadata = json.loads(done.model_dump_json())["response"]["metadata"]
+        assert len(wire_metadata) == 16
+        assert {key: value for key, value in wire_metadata.items() if key != TURN_LATENCY_METADATA_KEY} == {
+            f"client-{index}": "value" for index in range(client_count)
+        }
+        if client_count < 16:
+            assert json.loads(wire_metadata[TURN_LATENCY_METADATA_KEY])["turn_id"] == "turn_1"
+        else:
+            assert TURN_LATENCY_METADATA_KEY not in wire_metadata
+        assert created.response.metadata == metadata
+        assert service.turn_latency_store._trackers == {}
+
+    def test_expanded_latency_value_fits_realtime_limit_and_preserves_client_metadata(self, service, conn_id):
+        from openai.types.realtime.realtime_response_create_params import RealtimeResponseCreateParams
+
+        response_key = "1234567890abcdef" * 2
+        service._state(conn_id).current_response_params = RealtimeResponseCreateParams(metadata={"client": "kept"})
+        service.response._ensure_response(conn_id, response_key)
+        tracker = service.turn_latency_store.get_or_create_response(
+            response_key, turn_id="turn_123456", turn_revision=12, session_id=conn_id
+        )
+        tracker.stt_s = tracker.llm_ttft_s = tracker.llm_s = 0.12345678901234567
+        tracker.tts_ttfa_s = tracker.e2e_s = tracker.mlx_lock_wait_s = 0.12345678901234567
+        tracker.vad_decision_s = tracker.smart_turn_analysis_s = tracker.smart_turn_wait_s = 0.12345678901234567
+        tracker.smart_turn_status = "incomplete"
+        tracker.smart_turn_grace_s = 2.0
+        tracker.smart_turn_processing_delay_s = 0.6
+
+        done = service.finish_response(conn_id, response_key=response_key)[-1]
+        metadata = done.response.metadata
+        assert metadata["client"] == "kept"
+        assert len(metadata[TURN_LATENCY_METADATA_KEY]) <= 512
+        payload = json.loads(metadata[TURN_LATENCY_METADATA_KEY])
+        assert payload["hold_s"] == pytest.approx(0.12345678901234567, abs=1e-9)
+        assert payload["vad_decision_s"] == pytest.approx(0.12345678901234567, abs=1e-9)
+
+    def test_oversized_latency_value_does_not_replace_client_metadata(self, service, conn_id):
+        from openai.types.realtime.realtime_response_create_params import RealtimeResponseCreateParams
+
+        response_key = "response-key"
+        service._state(conn_id).current_response_params = RealtimeResponseCreateParams(metadata={"client": "kept"})
+        service.response._ensure_response(conn_id, response_key)
+        service.turn_latency_store.get_or_create_response(
+            response_key, turn_id="turn_" + "1" * 512, turn_revision=0, session_id=conn_id
+        )
+
+        done = service.finish_response(conn_id, response_key=response_key)[-1]
+        assert done.response.metadata == {"client": "kept"}
+
+    @pytest.mark.parametrize("status", ["completed", "cancelled", "failed", "incomplete"])
+    @pytest.mark.parametrize("conversation", ["auto", "none"])
+    @pytest.mark.parametrize("client_metadata", [{}, {"client-key": "client-value"}])
+    def test_unattributed_terminal_drops_client_latency_metadata(
+        self, service, conn_id, status, conversation, client_metadata
+    ):
+        metadata = {**client_metadata, TURN_LATENCY_METADATA_KEY: '{"version":1,"e2e_s":999}'}
+        created = service.handle_response_create(
+            conn_id,
+            ResponseCreateEvent(type="response.create", response={"metadata": metadata, "conversation": conversation}),
+        )
+        assert created.response.metadata == metadata
+
+        events = service.finish_response(conn_id, status=status)
+        done = next(event for event in events if isinstance(event, ResponseDoneEvent))
+        wire_metadata = json.loads(done.model_dump_json())["response"]["metadata"] or {}
+        if conversation == "auto":
+            record = json.loads(wire_metadata.pop(TURN_LATENCY_METADATA_KEY))
+            assert record["source"] == "client"
+            assert record["turn_id"] is None
+            assert record["e2e_s"] is None
+            assert record["status"] == status
+        assert wire_metadata == client_metadata
+        assert created.response.metadata == metadata
+        assert service.turn_latency_store._trackers == {}
 
     def test_finish_resets_state(self, service, conn_id):
         from openai.types.realtime.realtime_response_create_params import RealtimeResponseCreateParams
@@ -2270,9 +2868,58 @@ class TestResponseDoneOutputItems:
     response.function_call_arguments.done event) never see them.
     """
 
-    def test_output_includes_function_call_item(self, service, conn_id):
-        service.dispatch_pipeline_event(
+    def test_generated_tool_call_accepts_livekit_output_and_followup(
+        self, dispatch, service, conn_id, text_prompt_queue
+    ):
+        tool = (
+            FunctionToolCall(function_name="lookup", parameters={}, original_string="lookup()")
+            .to_realtime_function_tool_call()
+            .model_copy(update={"status": "completed"})
+        )
+        chat = service._state(conn_id).runtime_config.chat
+        call = RealtimeConversationItemFunctionCall.model_validate(tool.model_dump())
+        chat.add_ordered_function_call(call)
+        stream_events = dispatch(AssistantOutputEvent(tools=[tool]))
+        done = next(e for e in service.finish_response(conn_id) if isinstance(e, ResponseDoneEvent))
+        emitted_call = next(item for item in done.response.output if item.type == "function_call")
+        assert emitted_call.call_id == tool.call_id
+        for event in stream_events:
+            if isinstance(event, ResponseFunctionCallArgumentsDoneEvent):
+                assert event.call_id == tool.call_id
+                assert event.item_id == tool.id
+            elif isinstance(event, (ResponseOutputItemAddedEvent, ResponseOutputItemDoneEvent)):
+                assert event.item.call_id == tool.call_id
+                assert event.item.id == tool.id
+
+        # LiveKit Agents 1.8.5's _shorten_call_id hashes IDs longer than 32 characters.
+        output_call_id = emitted_call.call_id
+        if len(output_call_id) > 32:
+            output_call_id = hashlib.sha256(output_call_id.encode()).hexdigest()[:32]
+        result = service.handle_conversation_item_create(
             conn_id,
+            ConversationItemCreateEvent(
+                type="conversation.item.create",
+                item={"type": "function_call_output", "call_id": output_call_id, "output": "sunny"},
+            ),
+        )
+        assert len(result) == 1 and isinstance(result[0], ConversationItemCreatedEvent)
+        assert output_call_id == tool.call_id
+        assert len(tool.call_id) <= 32
+        assert chat.buffer[-1].call_id == tool.call_id
+        assert not chat.has_pending_tool_calls()
+
+        result = service.handle_response_create(conn_id, ResponseCreateEvent(type="response.create"))
+        assert isinstance(result, ResponseCreatedEvent)
+        request = text_prompt_queue.get_nowait()
+        assert isinstance(request, GenerateResponseRequest)
+        assert request.runtime_config.chat.tool_output_call_ids() == [tool.call_id]
+        dispatch(AssistantOutputEvent(text="It is sunny."))
+        followup_done = next(e for e in service.finish_response(conn_id) if isinstance(e, ResponseDoneEvent))
+        assert followup_done.response.status == "completed"
+        assert followup_done.response.output[0].content[0].transcript == "It is sunny."
+
+    def test_output_includes_function_call_item(self, dispatch, service, conn_id):
+        dispatch(
             AssistantOutputEvent(
                 text="Sure, ending the call.",
                 tools=[{"type": "function_call", "call_id": "call_1", "name": "endCall", "arguments": "{}"}],
@@ -2288,9 +2935,8 @@ class TestResponseDoneOutputItems:
         assert function_calls[0].call_id == "call_1"
         assert function_calls[0].arguments == "{}"
 
-    def test_function_call_only_response_skips_audio_done(self, service, conn_id):
-        stream_events = service.dispatch_pipeline_event(
-            conn_id,
+    def test_function_call_only_response_skips_audio_done(self, dispatch, service, conn_id):
+        stream_events = dispatch(
             AssistantOutputEvent(
                 text="",
                 tools=[
@@ -2314,9 +2960,9 @@ class TestResponseDoneOutputItems:
         assert item_done.item.id == function_event.item_id
         assert [item.id for item in done.response.output] == [function_event.item_id]
 
-    def test_output_includes_assistant_audio_message(self, service, conn_id):
-        service.dispatch_pipeline_event(conn_id, AssistantOutputEvent(text="First sentence."))
-        service.dispatch_pipeline_event(conn_id, AssistantOutputEvent(text="Second sentence."))
+    def test_output_includes_assistant_audio_message(self, dispatch, service, conn_id):
+        dispatch(AssistantOutputEvent(text="First sentence."))
+        dispatch(AssistantOutputEvent(text="Second sentence."))
         events = service.finish_response(conn_id)
         done = next(e for e in events if isinstance(e, ResponseDoneEvent))
         messages = [item for item in done.response.output if isinstance(item, RealtimeConversationItemAssistantMessage)]
@@ -2324,13 +2970,13 @@ class TestResponseDoneOutputItems:
         assert messages[0].content[0].type == "output_audio"
         assert messages[0].content[0].transcript == "First sentence. Second sentence."
 
-    def test_output_includes_assistant_text_message(self, service, conn_id):
+    def test_output_includes_assistant_text_message(self, dispatch, service, conn_id):
         from openai.types.realtime.realtime_response_create_params import RealtimeResponseCreateParams
 
         service._state(conn_id).current_response_params = RealtimeResponseCreateParams(
             output_modalities=["text"],
         )
-        service.dispatch_pipeline_event(conn_id, AssistantOutputEvent(text="Hello there."))
+        dispatch(AssistantOutputEvent(text="Hello there."))
         events = service.finish_response(conn_id)
         done = next(e for e in events if isinstance(e, ResponseDoneEvent))
         messages = [item for item in done.response.output if isinstance(item, RealtimeConversationItemAssistantMessage)]
@@ -2344,12 +2990,11 @@ class TestResponseDoneOutputItems:
         done = next(e for e in events if isinstance(e, ResponseDoneEvent))
         assert not done.response.output
 
-    def test_function_call_item_id_matches_its_arguments_done_event(self, service, conn_id):
+    def test_function_call_item_id_matches_its_arguments_done_event(self, dispatch, service, conn_id):
         """A client correlating the streamed arguments event with the item in
         response.output by item_id must find the same id in both places.
         """
-        stream_events = service.dispatch_pipeline_event(
-            conn_id,
+        stream_events = dispatch(
             AssistantOutputEvent(
                 text="One moment.",
                 tools=[{"type": "function_call", "call_id": "call_1", "name": "endCall", "arguments": "{}"}],
@@ -2363,9 +3008,8 @@ class TestResponseDoneOutputItems:
         )
         assert call_item.id == args_done.item_id
 
-    def test_every_output_item_has_a_distinct_id(self, service, conn_id):
-        stream_events = service.dispatch_pipeline_event(
-            conn_id,
+    def test_every_output_item_has_a_distinct_id(self, dispatch, service, conn_id):
+        stream_events = dispatch(
             AssistantOutputEvent(
                 text="One moment.",
                 tools=[
@@ -2395,10 +3039,9 @@ class TestResponseDoneOutputItems:
         assert [event.item_id for event in args_done] == ["fc_1", "fc_2"]
         assert output_ids[1:] == ["fc_1", "fc_2"]
 
-    def test_output_indexes_match_final_items_across_pipeline_chunks(self, service, conn_id):
-        text_events = service.dispatch_pipeline_event(conn_id, AssistantOutputEvent(text="One moment."))
-        tool_events = service.dispatch_pipeline_event(
-            conn_id,
+    def test_output_indexes_match_final_items_across_pipeline_chunks(self, dispatch, service, conn_id):
+        text_events = dispatch(AssistantOutputEvent(text="One moment."))
+        tool_events = dispatch(
             AssistantOutputEvent(
                 text="",
                 tools=[
@@ -2431,11 +3074,10 @@ class TestResponseDoneOutputItems:
         for event in output_events:
             assert done.response.output[event.output_index].id == event.item_id
 
-    def test_output_order_is_preserved_when_tool_precedes_text(self, service, conn_id):
+    def test_output_order_is_preserved_when_tool_precedes_text(self, dispatch, service, conn_id):
         tool_event = next(
             e
-            for e in service.dispatch_pipeline_event(
-                conn_id,
+            for e in dispatch(
                 AssistantOutputEvent(
                     text="",
                     tools=[
@@ -2453,7 +3095,7 @@ class TestResponseDoneOutputItems:
         )
         text_event = next(
             e
-            for e in service.dispatch_pipeline_event(conn_id, AssistantOutputEvent(text="After the call."))
+            for e in dispatch(AssistantOutputEvent(text="After the call."))
             if isinstance(e, ResponseAudioTranscriptDeltaEvent)
         )
         terminal_events = service.finish_response(conn_id)
@@ -2464,10 +3106,10 @@ class TestResponseDoneOutputItems:
         assert not any(isinstance(e, ResponseAudioDoneEvent) for e in terminal_events)
         assert [item.id for item in done.response.output] == [tool_event.item_id, text_event.item_id]
 
-    def test_audio_delta_reuses_known_assistant_output_identity(self, service, conn_id):
+    def test_audio_delta_reuses_known_assistant_output_identity(self, dispatch, service, conn_id):
         text_event = next(
             e
-            for e in service.dispatch_pipeline_event(conn_id, AssistantOutputEvent(text="Speaking now."))
+            for e in dispatch(AssistantOutputEvent(text="Speaking now."))
             if isinstance(e, ResponseAudioTranscriptDeltaEvent)
         )
         audio_delta = next(
@@ -2479,12 +3121,11 @@ class TestResponseDoneOutputItems:
         assert audio_delta.output_index == text_event.output_index
         assert done.response.output[audio_delta.output_index].id == audio_delta.item_id
 
-    def test_tool_boundary_closes_audio_first_output(self, service, conn_id):
+    def test_tool_boundary_closes_audio_first_output(self, dispatch, service, conn_id):
         audio_delta = next(
             e for e in service.encode_audio_chunk(conn_id, _pcm_bytes(256)) if isinstance(e, ResponseAudioDeltaEvent)
         )
-        tool_events = service.dispatch_pipeline_event(
-            conn_id,
+        tool_events = dispatch(
             AssistantOutputEvent(
                 tools=[
                     {
@@ -2501,7 +3142,7 @@ class TestResponseDoneOutputItems:
         tool_event = next(e for e in tool_events if isinstance(e, ResponseFunctionCallArgumentsDoneEvent))
         text_event = next(
             e
-            for e in service.dispatch_pipeline_event(conn_id, AssistantOutputEvent(text="Speaking now."))
+            for e in dispatch(AssistantOutputEvent(text="Speaking now."))
             if isinstance(e, ResponseAudioTranscriptDeltaEvent)
         )
 
@@ -2518,11 +3159,10 @@ class TestResponseDoneOutputItems:
             text_event.item_id,
         ]
 
-    def test_cancelled_audio_keeps_reserved_assistant_output_item(self, service, conn_id):
+    def test_cancelled_audio_keeps_reserved_assistant_output_item(self, dispatch, service, conn_id):
         tool_event = next(
             e
-            for e in service.dispatch_pipeline_event(
-                conn_id,
+            for e in dispatch(
                 AssistantOutputEvent(
                     text="",
                     tools=[
@@ -2554,18 +3194,15 @@ class TestResponseDoneOutputItems:
         assert assistant.content[0].type == "output_audio"
         assert assistant.content[0].transcript == ""
 
-    def test_assistant_id_survives_non_interrupting_user_speech(self, service, conn_id):
+    def test_assistant_id_survives_non_interrupting_user_speech(self, dispatch, service, conn_id):
         transcript_event = next(
             e
-            for e in service.dispatch_pipeline_event(conn_id, AssistantOutputEvent(text="Still speaking."))
+            for e in dispatch(AssistantOutputEvent(text="Still speaking."))
             if isinstance(e, ResponseAudioTranscriptDeltaEvent)
         )
         speech_event = next(
             e
-            for e in service.dispatch_pipeline_event(
-                conn_id,
-                SpeechStartedEvent(interrupt_response=False),
-            )
+            for e in dispatch(SpeechStartedEvent(interrupt_response=False))
             if isinstance(e, InputAudioBufferSpeechStartedEvent)
         )
         done = next(e for e in service.finish_response(conn_id) if isinstance(e, ResponseDoneEvent))
@@ -2576,9 +3213,8 @@ class TestResponseDoneOutputItems:
         assert message.id == transcript_event.item_id
         assert message.id != speech_event.item_id
 
-    def test_cancelled_response_preserves_completed_function_call(self, service, conn_id):
-        service.dispatch_pipeline_event(
-            conn_id,
+    def test_cancelled_response_preserves_completed_function_call(self, dispatch, service, conn_id):
+        dispatch(
             AssistantOutputEvent(
                 text="One moment.",
                 tools=[{"type": "function_call", "call_id": "call_1", "name": "endCall", "arguments": "{}"}],
@@ -2587,11 +3223,36 @@ class TestResponseDoneOutputItems:
         events = service.finish_response(conn_id, status="cancelled", reason="client_cancelled")
         done = next(e for e in events if isinstance(e, ResponseDoneEvent))
         assert done.response.output
-        assert [item.status for item in done.response.output] == ["incomplete", "completed"]
+        # The ordered tool call closed the message as completed before the cancel.
+        assert [item.status for item in done.response.output] == ["completed", "completed"]
 
-    def test_cancelled_response_marks_unfinished_function_call_incomplete(self, service, conn_id):
-        service.dispatch_pipeline_event(
-            conn_id,
+    def test_cancelled_response_keeps_closed_message_status(self, dispatch, service, conn_id):
+        service.response._ensure_response(conn_id)
+        events = dispatch(
+            AssistantOutputEvent(
+                parts=[
+                    AssistantTextPart(text="before"),
+                    AssistantToolCallPart(
+                        tool={"type": "function_call", "call_id": "c1", "name": "tool", "arguments": "{}"}
+                    ),
+                    AssistantTextPart(text="after"),
+                ]
+            ),
+        )
+        closed = [event for event in events if isinstance(event, ResponseOutputItemDoneEvent)]
+        assert [(event.output_index, event.item.status) for event in closed] == [(0, "completed"), (1, "completed")]
+
+        terminal = service.finish_response(conn_id, status="cancelled", reason="client_cancelled")
+        late = [event for event in terminal if isinstance(event, ResponseOutputItemDoneEvent)]
+        assert [(event.output_index, event.item.status) for event in late] == [(2, "incomplete")]
+        response_done = next(event for event in terminal if isinstance(event, ResponseDoneEvent))
+        # A message closed as completed before the cancel keeps that status in response.done.
+        assert [item.status for item in response_done.response.output] == ["completed", "completed", "incomplete"]
+        assert response_done.response.output[0] == closed[0].item
+        assert response_done.response.output[2] == late[0].item
+
+    def test_cancelled_response_marks_unfinished_function_call_incomplete(self, dispatch, service, conn_id):
+        dispatch(
             AssistantOutputEvent(
                 text="",
                 tools=[
@@ -2624,25 +3285,20 @@ class TestResponseDoneOutputItems:
 class TestDispatchPipelineEvent:
     # -- speech_started --
 
+    @pytest.mark.parametrize("tracked", [False, True])
     def test_transcription_failure_emits_error_without_llm_work(
-        self,
-        service,
-        conn_id,
-        text_prompt_queue,
-        should_listen,
+        self, dispatch, service, conn_id, text_prompt_queue, should_listen, tracked
     ):
+        tracker = SpeculativeTurnTracker() if tracked else None
+        service.speculative_turns = tracker
+        if tracker is not None:
+            tracker.speech_started(0)
         should_listen.clear()
-        started = service.dispatch_pipeline_event(
-            conn_id,
-            SpeechStartedEvent(turn_id="turn_1", turn_revision=0),
-        )
-        events = service.dispatch_pipeline_event(
-            conn_id,
-            TranscriptionFailedEvent(
-                message="transcription request timed out",
-                turn_id="turn_1",
-                turn_revision=0,
-            ),
+        started = dispatch(SpeechStartedEvent(turn_id="turn_1", turn_revision=0))
+        if tracker is not None:
+            tracker.segment_finalized(1000)
+        events = dispatch(
+            TranscriptionFailedEvent(message="transcription request timed out", turn_id="turn_1", turn_revision=0)
         )
 
         assert len(events) == 1
@@ -2659,23 +3315,21 @@ class TestDispatchPipelineEvent:
         assert state.input_items == {}
         assert state.input_item_by_turn_revision == {}
         assert state.response_pending is False
+        if tracker is not None:
+            assert tracker.phase == TurnPhase.CLOSED
+            assert tracker._committed == set()
+            assert tracker.begin_reopen_candidate("turn_1", 0) is None
 
     def test_stale_transcription_failure_does_not_reenable_listening(self, runtime_config):
         text_prompt_queue = Queue()
         should_listen = Event()
-        tracker = SpeculativeTurnTracker()
-        service = RealtimeService(
-            text_prompt_queue=text_prompt_queue,
-            should_listen=should_listen,
-            speculative_turns=tracker,
-        )
-        conn_id = service.register()
-        service._state(conn_id).runtime_config = runtime_config
+        service, conn_id, tracker = _speculative_service(runtime_config, should_listen, text_prompt_queue)
         service.dispatch_pipeline_event(
             conn_id,
             SpeechStartedEvent(turn_id="turn_1", turn_revision=0),
         )
-        tracker.observe("turn_1", 1)
+        tracker.start_turn()
+        reopen(tracker)
 
         events = service.dispatch_pipeline_event(
             conn_id,
@@ -2693,22 +3347,16 @@ class TestDispatchPipelineEvent:
 
     def test_late_failure_does_not_reenable_listening_for_overlapping_item(
         self,
+        dispatch,
         service,
         conn_id,
         should_listen,
     ):
-        first_started = service.dispatch_pipeline_event(
-            conn_id,
-            SpeechStartedEvent(turn_id="turn_1", turn_revision=0),
-        )
-        second_started = service.dispatch_pipeline_event(
-            conn_id,
-            SpeechStartedEvent(turn_id="turn_2", turn_revision=0),
-        )
+        first_started = dispatch(SpeechStartedEvent(turn_id="turn_1", turn_revision=0))
+        second_started = dispatch(SpeechStartedEvent(turn_id="turn_2", turn_revision=0))
         should_listen.clear()
 
-        events = service.dispatch_pipeline_event(
-            conn_id,
+        events = dispatch(
             TranscriptionFailedEvent(
                 message="transcription request timed out",
                 turn_id="turn_1",
@@ -2724,27 +3372,22 @@ class TestDispatchPipelineEvent:
 
     def test_duplicate_late_failure_does_not_terminalize_newer_item(
         self,
+        dispatch,
         service,
         conn_id,
         should_listen,
     ):
-        service.dispatch_pipeline_event(
-            conn_id,
-            SpeechStartedEvent(turn_id="turn_1", turn_revision=0),
-        )
+        dispatch(SpeechStartedEvent(turn_id="turn_1", turn_revision=0))
         failure = TranscriptionFailedEvent(
             message="transcription request timed out",
             turn_id="turn_1",
             turn_revision=0,
         )
-        service.dispatch_pipeline_event(conn_id, failure)
-        newer_started = service.dispatch_pipeline_event(
-            conn_id,
-            SpeechStartedEvent(turn_id="turn_2", turn_revision=0),
-        )
+        dispatch(failure)
+        newer_started = dispatch(SpeechStartedEvent(turn_id="turn_2", turn_revision=0))
         should_listen.clear()
 
-        events = service.dispatch_pipeline_event(conn_id, failure)
+        events = dispatch(failure)
 
         assert events == []
         assert not should_listen.is_set()
@@ -2752,23 +3395,17 @@ class TestDispatchPipelineEvent:
         assert state.current_input_item_id == newer_started[0].item_id
         assert newer_started[0].item_id in state.input_items
 
-    def test_speech_started_emits_event(self, service, conn_id):
-        events = service.dispatch_pipeline_event(
-            conn_id,
-            SpeechStartedEvent(),
-        )
+    def test_speech_started_emits_event(self, dispatch):
+        events = dispatch(SpeechStartedEvent())
         assert len(events) == 1
         evt = events[0]
         assert isinstance(evt, InputAudioBufferSpeechStartedEvent)
         assert evt.audio_start_ms == 0
         assert evt.item_id.startswith("item_")
 
-    def test_speech_started_cancels_active_response(self, service, conn_id):
+    def test_speech_started_cancels_active_response(self, dispatch, service, conn_id):
         service.response._ensure_response(conn_id)
-        events = service.dispatch_pipeline_event(
-            conn_id,
-            SpeechStartedEvent(),
-        )
+        events = dispatch(SpeechStartedEvent())
         cancel_events = [e for e in events if isinstance(e, (ResponseAudioDoneEvent, ResponseDoneEvent))]
         assert len(cancel_events) == 1
         done = [e for e in cancel_events if isinstance(e, ResponseDoneEvent)][0]
@@ -2777,16 +3414,13 @@ class TestDispatchPipelineEvent:
         speech = [e for e in events if isinstance(e, InputAudioBufferSpeechStartedEvent)]
         assert len(speech) == 1
 
-    def test_speech_started_no_response_emits_only_started(self, service, conn_id):
+    def test_speech_started_no_response_emits_only_started(self, dispatch):
         """speech_started without active response emits only the started event."""
-        events = service.dispatch_pipeline_event(
-            conn_id,
-            SpeechStartedEvent(),
-        )
+        events = dispatch(SpeechStartedEvent())
         assert len(events) == 1
         assert isinstance(events[0], InputAudioBufferSpeechStartedEvent)
 
-    def test_speech_started_does_not_cancel_when_interrupt_disabled(self, service, conn_id):
+    def test_speech_started_does_not_cancel_when_interrupt_disabled(self, dispatch, service, conn_id):
         """With interrupt_response=False, speech_started emits the started event but does NOT cancel the active response."""
         from openai.types.realtime.realtime_audio_input_turn_detection import ServerVad
 
@@ -2795,21 +3429,15 @@ class TestDispatchPipelineEvent:
             interrupt_response=False,
         )
         _, response_item_id = service.response._ensure_response(conn_id)
-        events = service.dispatch_pipeline_event(
-            conn_id,
-            SpeechStartedEvent(),
-        )
+        events = dispatch(SpeechStartedEvent())
         assert len(events) == 1
         assert isinstance(events[0], InputAudioBufferSpeechStartedEvent)
         assert service._state(conn_id).in_response is True
         assert service._state(conn_id).current_item_id == response_item_id
 
-    def test_speech_started_internal_non_interrupt_does_not_cancel(self, service, conn_id):
+    def test_speech_started_internal_non_interrupt_does_not_cancel(self, dispatch, service, conn_id):
         _, response_item_id = service.response._ensure_response(conn_id)
-        events = service.dispatch_pipeline_event(
-            conn_id,
-            SpeechStartedEvent(interrupt_response=False),
-        )
+        events = dispatch(SpeechStartedEvent(interrupt_response=False))
 
         assert len(events) == 1
         assert isinstance(events[0], InputAudioBufferSpeechStartedEvent)
@@ -2819,13 +3447,13 @@ class TestDispatchPipelineEvent:
         assert len(done_events) == 1
         assert isinstance(done_events[0], ResponseDoneEvent)
 
-    def test_consecutive_speech_cycles_get_distinct_item_ids(self, service, conn_id):
+    def test_consecutive_speech_cycles_get_distinct_item_ids(self, dispatch):
         """Each speech_started/stopped cycle generates a new unique item_id."""
-        started_1 = service.dispatch_pipeline_event(conn_id, SpeechStartedEvent())
-        stopped_1 = service.dispatch_pipeline_event(conn_id, SpeechStoppedEvent())
+        started_1 = dispatch(SpeechStartedEvent())
+        stopped_1 = dispatch(SpeechStoppedEvent())
 
-        started_2 = service.dispatch_pipeline_event(conn_id, SpeechStartedEvent())
-        stopped_2 = service.dispatch_pipeline_event(conn_id, SpeechStoppedEvent())
+        started_2 = dispatch(SpeechStartedEvent())
+        stopped_2 = dispatch(SpeechStoppedEvent())
 
         id_1 = started_1[0].item_id
         id_2 = started_2[0].item_id
@@ -2835,66 +3463,100 @@ class TestDispatchPipelineEvent:
 
     # -- speech_stopped --
 
-    def test_speech_stopped_emits_event(self, service, conn_id):
-        service.dispatch_pipeline_event(conn_id, SpeechStartedEvent())
-        events = service.dispatch_pipeline_event(
-            conn_id,
-            SpeechStoppedEvent(),
-        )
-        assert len(events) == 1
+    def test_speech_stopped_emits_event(self, dispatch):
+        dispatch(SpeechStartedEvent())
+        events = dispatch(SpeechStoppedEvent())
+        assert len(events) == 3
         evt = events[0]
         assert isinstance(evt, InputAudioBufferSpeechStoppedEvent)
         assert evt.audio_end_ms == 0
 
-    def test_speech_stopped_same_item_id_as_started(self, service, conn_id):
-        started = service.dispatch_pipeline_event(
-            conn_id,
-            SpeechStartedEvent(),
-        )
-        stopped = service.dispatch_pipeline_event(
-            conn_id,
-            SpeechStoppedEvent(),
-        )
+    def test_speech_stopped_same_item_id_as_started(self, dispatch):
+        started = dispatch(SpeechStartedEvent())
+        stopped = dispatch(SpeechStoppedEvent())
         assert started[0].item_id == stopped[0].item_id
 
-    def test_speech_stopped_stores_duration(self, service, conn_id):
-        service.dispatch_pipeline_event(conn_id, SpeechStartedEvent())
-        service.dispatch_pipeline_event(
-            conn_id,
-            SpeechStoppedEvent(duration_s=2.5),
-        )
+    def test_speech_stopped_stores_duration(self, dispatch, service, conn_id):
+        dispatch(SpeechStartedEvent())
+        dispatch(SpeechStoppedEvent(duration_s=2.5))
         assert service._state(conn_id).input_audio_duration_s == 2.5
 
-    def test_speech_stopped_zero_duration_not_stored(self, service, conn_id):
+    def test_speech_stopped_zero_duration_not_stored(self, dispatch, service, conn_id):
         """Phantom trigger (duration_s=0) emits stopped event but doesn't overwrite duration."""
-        service.dispatch_pipeline_event(conn_id, SpeechStartedEvent())
-        events = service.dispatch_pipeline_event(
-            conn_id,
-            SpeechStoppedEvent(),
-        )
-        assert len(events) == 1
+        dispatch(SpeechStartedEvent())
+        events = dispatch(SpeechStoppedEvent())
+        assert len(events) == 3
         assert isinstance(events[0], InputAudioBufferSpeechStoppedEvent)
         assert service._state(conn_id).input_audio_duration_s == 0.0
 
     # -- assistant_text --
 
-    def test_assistant_text_emits_transcript_delta(self, service, conn_id):
-        events = service.dispatch_pipeline_event(
-            conn_id,
-            AssistantOutputEvent(text="Hello there"),
-        )
-        assert len(events) == 2
+    def test_assistant_text_emits_transcript_delta(self, dispatch):
+        events = dispatch(AssistantOutputEvent(text="Hello there"))
+        assert len(events) == 4
         assert isinstance(events[0], ResponseCreatedEvent)
-        evt = events[1]
+        assert isinstance(events[1], ResponseOutputItemAddedEvent)
+        assert isinstance(events[2], ResponseContentPartAddedEvent)
+        evt = events[3]
         assert isinstance(evt, ResponseAudioTranscriptDeltaEvent)
         assert evt.content_index == 0
         assert evt.output_index == 0
         assert evt.delta == "Hello there"
 
-    def test_audio_transcript_deltas_match_single_terminal_done(self, service, conn_id):
+    def test_text_response_emits_complete_message_lifecycle(self, dispatch, service, conn_id):
+        from openai.types.realtime.realtime_response_create_params import RealtimeResponseCreateParams
+
+        service._state(conn_id).current_response_params = RealtimeResponseCreateParams(
+            output_modalities=["text"],
+        )
+
+        streamed = dispatch(AssistantOutputEvent(text="Hello there"))
+        terminal = service.finish_response(conn_id)
+
+        assert [event.type for event in streamed] == [
+            "response.created",
+            "response.output_item.added",
+            "response.content_part.added",
+            "response.output_text.delta",
+        ]
+        added_item = streamed[1]
+        added_part = streamed[2]
+        delta = streamed[3]
+        assert isinstance(added_item, ResponseOutputItemAddedEvent)
+        assert isinstance(added_part, ResponseContentPartAddedEvent)
+        assert isinstance(delta, ResponseTextDeltaEvent)
+        assert added_item.item.status == "in_progress"
+        assert added_item.item.content == []
+        assert added_part.part.type == "text"
+        assert added_part.part.text == ""
+
+        assert [event.type for event in terminal] == [
+            "response.output_text.done",
+            "response.content_part.done",
+            "response.output_item.done",
+            "response.done",
+        ]
+        done_part = terminal[1]
+        done_item = terminal[2]
+        response_done = terminal[3]
+        assert isinstance(done_part, ResponseContentPartDoneEvent)
+        assert isinstance(done_item, ResponseOutputItemDoneEvent)
+        assert isinstance(response_done, ResponseDoneEvent)
+        assert done_part.part.type == "text"
+        assert done_part.part.text == "Hello there"
+        assert done_item.item.status == "completed"
+        assert done_item.item.content[0].text == "Hello there"
+        assert done_item.item == response_done.response.output[0]
+
+        lifecycle_events = [added_item, added_part, delta, done_part, done_item]
+        assert {event.response_id for event in lifecycle_events} == {response_done.response.id}
+        assert {event.item_id for event in [added_part, delta, done_part]} == {added_item.item.id}
+        assert {event.output_index for event in lifecycle_events} == {0}
+
+    def test_audio_transcript_deltas_match_single_terminal_done(self, dispatch, service, conn_id):
         service.response._ensure_response(conn_id)
-        first = service.dispatch_pipeline_event(conn_id, AssistantOutputEvent(text="Hello there."))
-        second = service.dispatch_pipeline_event(conn_id, AssistantOutputEvent(text="How are you?"))
+        first = dispatch(AssistantOutputEvent(text="Hello there."))
+        second = dispatch(AssistantOutputEvent(text="How are you?"))
         service.encode_audio_chunk(conn_id, _pcm_bytes(256))
 
         deltas = [event for event in [*first, *second] if isinstance(event, ResponseAudioTranscriptDeltaEvent)]
@@ -2921,14 +3583,16 @@ class TestDispatchPipelineEvent:
         assert [event.type for event in terminal] == [
             "response.output_audio.done",
             "response.output_audio_transcript.done",
+            "response.content_part.done",
+            "response.output_item.done",
             "response.done",
         ]
 
-    def test_audio_transcript_normalizes_chunk_whitespace_in_deltas_and_done(self, service, conn_id):
+    def test_audio_transcript_normalizes_chunk_whitespace_in_deltas_and_done(self, dispatch, service, conn_id):
         service.response._ensure_response(conn_id)
-        first = service.dispatch_pipeline_event(conn_id, AssistantOutputEvent(text="  Hello there.  \n"))
-        whitespace = service.dispatch_pipeline_event(conn_id, AssistantOutputEvent(text=" \t\n"))
-        second = service.dispatch_pipeline_event(conn_id, AssistantOutputEvent(text="  How are you?  "))
+        first = dispatch(AssistantOutputEvent(text="  Hello there.  \n"))
+        whitespace = dispatch(AssistantOutputEvent(text=" \t\n"))
+        second = dispatch(AssistantOutputEvent(text="  How are you?  "))
 
         deltas = [
             event for event in [*first, *whitespace, *second] if isinstance(event, ResponseAudioTranscriptDeltaEvent)
@@ -2939,9 +3603,13 @@ class TestDispatchPipelineEvent:
         transcript_done = next(event for event in terminal if isinstance(event, ResponseAudioTranscriptDoneEvent))
         assert transcript_done.transcript == "".join(event.delta for event in deltas) == "Hello there. How are you?"
 
-    def test_cancelled_audio_transcript_emits_single_terminal_done(self, service, conn_id):
+    def test_cancelled_audio_transcript_emits_single_terminal_done(self, dispatch, service, conn_id):
         service.response._ensure_response(conn_id)
-        delta = service.dispatch_pipeline_event(conn_id, AssistantOutputEvent(text="partial"))[0]
+        delta = next(
+            event
+            for event in dispatch(AssistantOutputEvent(text="partial"))
+            if isinstance(event, ResponseAudioTranscriptDeltaEvent)
+        )
         service.encode_audio_chunk(conn_id, _pcm_bytes(256))
 
         terminal = service.finish_response(conn_id, status="cancelled", reason="client_cancelled")
@@ -2955,9 +3623,13 @@ class TestDispatchPipelineEvent:
         assert response_done.response.output[0].status == "incomplete"
 
     @pytest.mark.parametrize("status", ["failed", "incomplete"])
-    def test_non_completed_audio_transcript_emits_single_terminal_done(self, service, conn_id, status):
+    def test_non_completed_audio_transcript_emits_single_terminal_done(self, dispatch, service, conn_id, status):
         service.response._ensure_response(conn_id)
-        delta = service.dispatch_pipeline_event(conn_id, AssistantOutputEvent(text="partial"))[0]
+        delta = next(
+            event
+            for event in dispatch(AssistantOutputEvent(text="partial"))
+            if isinstance(event, ResponseAudioTranscriptDeltaEvent)
+        )
         service.encode_audio_chunk(conn_id, _pcm_bytes(256))
 
         terminal = service.finish_response(conn_id, status=status)
@@ -2969,15 +3641,16 @@ class TestDispatchPipelineEvent:
         assert [event.type for event in terminal] == [
             "response.output_audio.done",
             "response.output_audio_transcript.done",
+            "response.content_part.done",
+            "response.output_item.done",
             "response.done",
         ]
         assert response_done.response.status == status
         assert response_done.response.output[0].status == "incomplete"
 
-    def test_assistant_text_with_tools(self, service, conn_id):
+    def test_assistant_text_with_tools(self, dispatch, service, conn_id):
         service.response._ensure_response(conn_id)
-        events = service.dispatch_pipeline_event(
-            conn_id,
+        events = dispatch(
             AssistantOutputEvent(
                 text="Let me check",
                 tools=[
@@ -2986,29 +3659,40 @@ class TestDispatchPipelineEvent:
                 ],
             ),
         )
-        assert len(events) == 7
-        assert isinstance(events[0], ResponseAudioTranscriptDeltaEvent)
-        assert events[0].output_index == 0
-        assert isinstance(events[1], ResponseOutputItemAddedEvent)
-        assert events[1].item.call_id == "c1"
-        assert isinstance(events[2], ResponseFunctionCallArgumentsDoneEvent)
-        assert events[2].output_index == 1
-        assert events[2].name == "get_weather"
-        assert events[2].call_id == "c1"
-        assert json.loads(events[2].arguments) == {"city": "Paris"}
-        assert isinstance(events[3], ResponseOutputItemDoneEvent)
-        assert events[3].item.status == "completed"
-        assert events[3].item.call_id == "c1"
-        assert isinstance(events[4], ResponseOutputItemAddedEvent)
-        assert isinstance(events[5], ResponseFunctionCallArgumentsDoneEvent)
-        assert events[5].output_index == 2
-        assert isinstance(events[6], ResponseOutputItemDoneEvent)
-        assert events[6].item.call_id == "c2"
+        assert [event.type for event in events] == [
+            "response.output_item.added",
+            "response.content_part.added",
+            "response.output_audio_transcript.delta",
+            "response.output_audio_transcript.done",
+            "response.content_part.done",
+            "response.output_item.done",
+            "response.output_item.added",
+            "response.function_call_arguments.done",
+            "response.output_item.done",
+            "response.output_item.added",
+            "response.function_call_arguments.done",
+            "response.output_item.done",
+        ]
+        transcript = events[2]
+        first_tool = events[7]
+        assert isinstance(transcript, ResponseAudioTranscriptDeltaEvent)
+        assert transcript.output_index == 0
+        assert isinstance(first_tool, ResponseFunctionCallArgumentsDoneEvent)
+        assert first_tool.output_index == 1
+        assert first_tool.name == "get_weather"
+        assert first_tool.call_id == "c1"
+        assert json.loads(first_tool.arguments) == {"city": "Paris"}
+        assert isinstance(events[8], ResponseOutputItemDoneEvent)
+        assert events[8].item.status == "completed"
+        assert events[8].item.call_id == "c1"
+        assert isinstance(events[10], ResponseFunctionCallArgumentsDoneEvent)
+        assert events[10].output_index == 2
+        assert isinstance(events[11], ResponseOutputItemDoneEvent)
+        assert events[11].item.call_id == "c2"
 
-    def test_assistant_text_tools_only(self, service, conn_id):
+    def test_assistant_text_tools_only(self, dispatch, service, conn_id):
         service.response._ensure_response(conn_id)
-        events = service.dispatch_pipeline_event(
-            conn_id,
+        events = dispatch(
             AssistantOutputEvent(
                 text="",
                 tools=[{"type": "function_call", "call_id": "c1", "name": "f1", "arguments": "{}"}],
@@ -3021,10 +3705,9 @@ class TestDispatchPipelineEvent:
         assert isinstance(events[2], ResponseOutputItemDoneEvent)
         assert events[2].output_index == 0
 
-    def test_assistant_parts_preserve_tool_text_tool_text_order(self, service, conn_id):
+    def test_assistant_parts_preserve_tool_text_tool_text_order(self, dispatch, service, conn_id):
         service.response._ensure_response(conn_id)
-        events = service.dispatch_pipeline_event(
-            conn_id,
+        events = dispatch(
             AssistantOutputEvent(
                 parts=[
                     AssistantToolCallPart(
@@ -3043,10 +3726,17 @@ class TestDispatchPipelineEvent:
             "response.output_item.added",
             "response.function_call_arguments.done",
             "response.output_item.done",
+            "response.output_item.added",
+            "response.content_part.added",
             "response.output_audio_transcript.delta",
+            "response.output_audio_transcript.done",
+            "response.content_part.done",
+            "response.output_item.done",
             "response.output_item.added",
             "response.function_call_arguments.done",
             "response.output_item.done",
+            "response.output_item.added",
+            "response.content_part.added",
             "response.output_audio_transcript.delta",
         ]
         output_events = [
@@ -3061,7 +3751,6 @@ class TestDispatchPipelineEvent:
         transcript_done = [event for event in terminal if isinstance(event, ResponseAudioTranscriptDoneEvent)]
         response_done = next(event for event in terminal if isinstance(event, ResponseDoneEvent))
         assert [(event.output_index, event.transcript) for event in transcript_done] == [
-            (1, "between"),
             (3, "after"),
         ]
         assert [item.type for item in response_done.response.output] == [
@@ -3072,40 +3761,34 @@ class TestDispatchPipelineEvent:
         ]
         assert [item.id for item in response_done.response.output] == [event.item_id for event in output_events]
 
-    def test_assistant_part_indices_continue_across_pipeline_events(self, service, conn_id):
+    def test_assistant_part_indices_continue_across_pipeline_events(self, dispatch, service, conn_id):
         service.response._ensure_response(conn_id)
-        first = service.dispatch_pipeline_event(conn_id, AssistantOutputEvent(text="before"))
-        second = service.dispatch_pipeline_event(
-            conn_id,
-            AssistantOutputEvent(tools=[{"type": "function_call", "call_id": "c1", "name": "tool", "arguments": "{}"}]),
+        first = dispatch(AssistantOutputEvent(text="before"))
+        second = dispatch(
+            AssistantOutputEvent(tools=[{"type": "function_call", "call_id": "c1", "name": "tool", "arguments": "{}"}])
         )
-        third = service.dispatch_pipeline_event(conn_id, AssistantOutputEvent(text="after"))
+        third = dispatch(AssistantOutputEvent(text="after"))
 
+        first_delta = next(event for event in first if isinstance(event, ResponseAudioTranscriptDeltaEvent))
         function_event = next(event for event in second if isinstance(event, ResponseFunctionCallArgumentsDoneEvent))
-        assert [first[0].output_index, function_event.output_index, third[0].output_index] == [0, 1, 2]
-        assert len({first[0].item_id, function_event.item_id, third[0].item_id}) == 3
+        third_delta = next(event for event in third if isinstance(event, ResponseAudioTranscriptDeltaEvent))
+        assert [first_delta.output_index, function_event.output_index, third_delta.output_index] == [0, 1, 2]
+        assert len({first_delta.item_id, function_event.item_id, third_delta.item_id}) == 3
 
-    def test_interleaved_audio_switches_output_identity_and_closes_each_item(self, service, conn_id):
+    def test_interleaved_audio_switches_output_identity_and_closes_each_item(self, dispatch, service, conn_id):
         response_key = "response_1"
-        first_text = service.dispatch_pipeline_event(
-            conn_id,
-            AssistantOutputEvent(response_key=response_key, text="before"),
-        )
+        first_text = dispatch(AssistantOutputEvent(response_key=response_key, text="before"))
         first_audio = [
             *service.encode_audio_chunk(conn_id, _pcm_bytes(256), response_key),
             *service.encode_audio_chunk(conn_id, _pcm_bytes(256), response_key),
         ]
-        tool_events = service.dispatch_pipeline_event(
-            conn_id,
+        tool_events = dispatch(
             AssistantOutputEvent(
                 response_key=response_key,
                 tools=[{"type": "function_call", "call_id": "c1", "name": "tool", "arguments": "{}"}],
             ),
         )
-        second_text = service.dispatch_pipeline_event(
-            conn_id,
-            AssistantOutputEvent(response_key=response_key, text="after"),
-        )
+        second_text = dispatch(AssistantOutputEvent(response_key=response_key, text="after"))
         second_audio = service.encode_audio_chunk(conn_id, _pcm_bytes(256), response_key)
         terminal = service.finish_response(conn_id)
 
@@ -3123,15 +3806,14 @@ class TestDispatchPipelineEvent:
         assert [event.output_index for event in audio_done] == [0, 2]
         assert [item.id for item in response_done.response.output] == [event.item_id for event in output_events]
 
-    def test_early_tool_call_waits_for_preceding_text_but_not_its_tts(self, service, conn_id):
+    def test_early_tool_call_waits_for_preceding_text_but_not_its_tts(self, dispatch, service, conn_id):
         response_key = "response_1"
         tool = AssistantToolCallPart(tool={"type": "function_call", "call_id": "c1", "name": "tool", "arguments": "{}"})
 
         # The side channel may outrun the TTS queue, but cannot overtake the
         # preceding assistant part in the public response.
         assert (
-            service.dispatch_pipeline_event(
-                conn_id,
+            dispatch(
                 AssistantToolCallReadyEvent(
                     response_key=response_key,
                     output_sequence=1,
@@ -3140,8 +3822,7 @@ class TestDispatchPipelineEvent:
             )
             == []
         )
-        events = service.dispatch_pipeline_event(
-            conn_id,
+        events = dispatch(
             AssistantOutputEvent(
                 response_key=response_key,
                 output_sequence=0,
@@ -3151,53 +3832,127 @@ class TestDispatchPipelineEvent:
 
         assert [event.type for event in events] == [
             "response.created",
+            "response.output_item.added",
+            "response.content_part.added",
             "response.output_audio_transcript.delta",
             "response.output_item.added",
             "response.function_call_arguments.done",
             "response.output_item.done",
         ]
-        assert [event.output_index for event in events[1:]] == [0, 1, 1, 1]
+        assert [event.output_index for event in events[1:]] == [0, 0, 0, 1, 1, 1]
 
         # Audio can continue after the function event. The ordered copy of the
         # tool call closes it later without exposing a duplicate call.
         service.encode_audio_chunk(conn_id, _pcm_bytes(256), response_key)
-        ordered_tool = service.dispatch_pipeline_event(
-            conn_id,
+        ordered_tool = dispatch(
             AssistantOutputEvent(
                 response_key=response_key,
                 output_sequence=1,
                 parts=[tool],
             ),
         )
-        assert [event.type for event in ordered_tool] == ["response.output_audio.done"]
+        assert [event.type for event in ordered_tool] == [
+            "response.output_audio.done",
+            "response.output_audio_transcript.done",
+            "response.content_part.done",
+            "response.output_item.done",
+        ]
 
         terminal = service.finish_response(conn_id)
         response_done = next(event for event in terminal if isinstance(event, ResponseDoneEvent))
         assert [item.type for item in response_done.response.output] == ["message", "function_call"]
 
-    def test_later_audio_does_not_close_silent_intermediate_outputs(self, service, conn_id):
+    def test_early_tool_call_closes_preceding_text_only_message(self, dispatch, service, conn_id):
+        """A text-only message has no TTS to wait for, so an early tool closes it."""
+        from openai.types.realtime.realtime_response_create_params import RealtimeResponseCreateParams
+
         response_key = "response_1"
-        service.dispatch_pipeline_event(
-            conn_id,
-            AssistantOutputEvent(response_key=response_key, text="a"),
+        service._state(conn_id).current_response_params = RealtimeResponseCreateParams(
+            output_modalities=["text"],
         )
+        service.response._ensure_response(conn_id)
+        tool = AssistantToolCallPart(tool={"type": "function_call", "call_id": "c1", "name": "tool", "arguments": "{}"})
+
+        assert (
+            dispatch(
+                AssistantToolCallReadyEvent(
+                    response_key=response_key,
+                    output_sequence=1,
+                    part=tool,
+                ),
+            )
+            == []
+        )
+
+        events = dispatch(
+            AssistantOutputEvent(
+                response_key=response_key,
+                output_sequence=0,
+                parts=[AssistantTextPart(text="before")],
+            ),
+        )
+
+        # The first message finished streaming, so its lifecycle closes here
+        # rather than waiting for the cancel.
+        assert [event.type for event in events] == [
+            "response.output_item.added",
+            "response.content_part.added",
+            "response.output_text.delta",
+            "response.output_text.done",
+            "response.content_part.done",
+            "response.output_item.done",
+            "response.output_item.added",
+            "response.function_call_arguments.done",
+            "response.output_item.done",
+        ]
+        assert [event.output_index for event in events] == [0, 0, 0, 0, 0, 0, 1, 1, 1]
+        closed_message = events[5]
+        assert isinstance(closed_message, ResponseOutputItemDoneEvent)
+        assert closed_message.item.status == "completed"
+
+        ordered_tool = dispatch(
+            AssistantOutputEvent(
+                response_key=response_key,
+                output_sequence=1,
+                parts=[tool],
+            ),
+        )
+        assert [event.type for event in ordered_tool] == []
+
+        dispatch(
+            AssistantOutputEvent(
+                response_key=response_key,
+                output_sequence=2,
+                parts=[AssistantTextPart(text="after")],
+            ),
+        )
+
+        terminal = service.finish_response(conn_id, status="cancelled")
+        response_done = next(event for event in terminal if isinstance(event, ResponseDoneEvent))
+        assert [item.status for item in response_done.response.output] == [
+            "completed",
+            "completed",
+            "incomplete",
+        ]
+
+    def test_later_audio_does_not_close_silent_intermediate_outputs(self, dispatch, service, conn_id):
+        response_key = "response_1"
+        dispatch(AssistantOutputEvent(response_key=response_key, text="a"))
         first_audio = service.encode_audio_chunk(conn_id, _pcm_bytes(256), response_key)
-        first_tool = service.dispatch_pipeline_event(
-            conn_id,
+        first_tool = dispatch(
             AssistantOutputEvent(
                 response_key=response_key,
                 tools=[{"type": "function_call", "call_id": "c1", "name": "first", "arguments": "{}"}],
             ),
         )
-        service.dispatch_pipeline_event(conn_id, AssistantOutputEvent(response_key=response_key, text="b"))
-        service.dispatch_pipeline_event(
-            conn_id,
+        dispatch(AssistantOutputEvent(response_key=response_key, text="b"))
+        dispatch(
             AssistantOutputEvent(
                 response_key=response_key,
                 tools=[{"type": "function_call", "call_id": "c2", "name": "second", "arguments": "{}"}],
             ),
         )
-        service.dispatch_pipeline_event(conn_id, AssistantOutputEvent(response_key=response_key, text="c"))
+        dispatch(AssistantOutputEvent(response_key=response_key, text="c"))
         last_audio = service.encode_audio_chunk(conn_id, _pcm_bytes(256), response_key)
         terminal = service.finish_response(conn_id)
 
@@ -3213,15 +3968,14 @@ class TestDispatchPipelineEvent:
             ("response.output_audio.done", 4),
         ]
 
-    def test_text_only_interleaving_closes_each_text_item_before_response_done(self, service, conn_id):
+    def test_text_only_interleaving_closes_each_text_item_before_response_done(self, dispatch, service, conn_id):
         from openai.types.realtime.realtime_response_create_params import RealtimeResponseCreateParams
 
         service._state(conn_id).current_response_params = RealtimeResponseCreateParams(
             output_modalities=["text"],
         )
         service.response._ensure_response(conn_id)
-        events = service.dispatch_pipeline_event(
-            conn_id,
+        events = dispatch(
             AssistantOutputEvent(
                 parts=[
                     AssistantTextPart(text="before"),
@@ -3234,39 +3988,43 @@ class TestDispatchPipelineEvent:
         )
 
         assert [event.type for event in events] == [
+            "response.output_item.added",
+            "response.content_part.added",
             "response.output_text.delta",
+            "response.output_text.done",
+            "response.content_part.done",
+            "response.output_item.done",
             "response.output_item.added",
             "response.function_call_arguments.done",
             "response.output_item.done",
+            "response.output_item.added",
+            "response.content_part.added",
             "response.output_text.delta",
         ]
-        assert [event.output_index for event in events] == [0, 1, 1, 1, 2]
+        assert [event.output_index for event in events] == [0, 0, 0, 0, 0, 0, 1, 1, 1, 2, 2, 2]
 
         done_events = service.finish_response(conn_id)
         text_done = [event for event in done_events if isinstance(event, ResponseTextDoneEvent)]
-        assert [(event.output_index, event.text) for event in text_done] == [(0, "before"), (2, "after")]
+        assert [(event.output_index, event.text) for event in text_done] == [(2, "after")]
         response_done = done_events[-1]
         assert isinstance(response_done, ResponseDoneEvent)
         assert [item.type for item in response_done.response.output] == ["message", "function_call", "message"]
 
-    def test_assistant_text_text_only_emits_text_events(self, service, conn_id):
+    def test_assistant_text_text_only_emits_text_events(self, dispatch, service, conn_id):
         from openai.types.realtime.realtime_response_create_params import RealtimeResponseCreateParams
 
         service._state(conn_id).current_response_params = RealtimeResponseCreateParams(
             output_modalities=["text"],
         )
         service.response._ensure_response(conn_id)
-        events = service.dispatch_pipeline_event(
-            conn_id,
-            AssistantOutputEvent(text="Hello there"),
-        )
-        # on_assistant_output streams only the delta now; the matching done is
-        # emitted once at close in finish_response.
-        assert len(events) == 1
-        assert isinstance(events[0], ResponseTextDeltaEvent)
-        assert events[0].content_index == 0
-        assert events[0].output_index == 0
-        assert events[0].delta == "Hello there"
+        events = dispatch(AssistantOutputEvent(text="Hello there"))
+        assert len(events) == 3
+        assert isinstance(events[0], ResponseOutputItemAddedEvent)
+        assert isinstance(events[1], ResponseContentPartAddedEvent)
+        assert isinstance(events[2], ResponseTextDeltaEvent)
+        assert events[2].content_index == 0
+        assert events[2].output_index == 0
+        assert events[2].delta == "Hello there"
         assert not any(isinstance(e, ResponseTextDoneEvent) for e in events)
         assert not any(isinstance(e, ResponseAudioTranscriptDoneEvent) for e in events)
 
@@ -3277,21 +4035,21 @@ class TestDispatchPipelineEvent:
         assert text_done[0].output_index == 0
         assert text_done[0].text == "Hello there"
 
-    def test_text_only_done_concatenates_streamed_parts(self, service, conn_id):
+    def test_text_only_done_concatenates_streamed_parts(self, dispatch, service, conn_id):
         from openai.types.realtime.realtime_response_create_params import RealtimeResponseCreateParams
 
         service._state(conn_id).current_response_params = RealtimeResponseCreateParams(
             output_modalities=["text"],
         )
-        service.dispatch_pipeline_event(conn_id, AssistantOutputEvent(text="Hello there. "))
-        service.dispatch_pipeline_event(conn_id, AssistantOutputEvent(text="How are you?"))
+        dispatch(AssistantOutputEvent(text="Hello there. "))
+        dispatch(AssistantOutputEvent(text="How are you?"))
         done_events = service.finish_response(conn_id)
         text_done = [e for e in done_events if isinstance(e, ResponseTextDoneEvent)]
         assert len(text_done) == 1
         # done.text concatenates the raw streamed parts verbatim (== sum of deltas).
         assert text_done[0].text == "Hello there. How are you?"
 
-    def test_text_only_preserves_standalone_whitespace_deltas(self, service, conn_id):
+    def test_text_only_preserves_standalone_whitespace_deltas(self, dispatch, service, conn_id):
         from openai.types.realtime.realtime_response_create_params import RealtimeResponseCreateParams
 
         service._state(conn_id).current_response_params = RealtimeResponseCreateParams(
@@ -3300,7 +4058,7 @@ class TestDispatchPipelineEvent:
 
         events = []
         for text in ("Hello", " ", "world", "\n"):
-            events.extend(service.dispatch_pipeline_event(conn_id, AssistantOutputEvent(text=text)))
+            events.extend(dispatch(AssistantOutputEvent(text=text)))
 
         deltas = [event.delta for event in events if isinstance(event, ResponseTextDeltaEvent)]
         assert deltas == ["Hello", " ", "world", "\n"]
@@ -3308,74 +4066,145 @@ class TestDispatchPipelineEvent:
         text_done = next(event for event in done_events if isinstance(event, ResponseTextDoneEvent))
         assert text_done.text == "Hello world\n"
 
-    def test_text_only_emits_text_done_on_cancel(self, service, conn_id):
+    def test_text_only_emits_text_done_on_cancel(self, dispatch, service, conn_id):
         from openai.types.realtime.realtime_response_create_params import RealtimeResponseCreateParams
 
         service._state(conn_id).current_response_params = RealtimeResponseCreateParams(
             output_modalities=["text"],
         )
-        service.dispatch_pipeline_event(conn_id, AssistantOutputEvent(text="partial"))
+        dispatch(AssistantOutputEvent(text="partial"))
         done_events = service.finish_response(conn_id, status="cancelled", reason="client_cancelled")
         text_done = next(event for event in done_events if isinstance(event, ResponseTextDoneEvent))
         assert text_done.text == "partial"
         assert any(isinstance(e, ResponseDoneEvent) for e in done_events)
 
-    def test_assistant_text_text_only_keeps_tool_events(self, service, conn_id):
+    def test_assistant_text_text_only_keeps_tool_events(self, dispatch, service, conn_id):
         from openai.types.realtime.realtime_response_create_params import RealtimeResponseCreateParams
 
         service._state(conn_id).current_response_params = RealtimeResponseCreateParams(
             output_modalities=["text"],
         )
         service.response._ensure_response(conn_id)
-        events = service.dispatch_pipeline_event(
-            conn_id,
+        events = dispatch(
             AssistantOutputEvent(
                 text="Let me check",
                 tools=[{"type": "function_call", "call_id": "c1", "name": "get_weather", "arguments": "{}"}],
             ),
         )
-        # No per-chunk done anymore: delta, then the tool event at output_index 1.
-        assert isinstance(events[0], ResponseTextDeltaEvent)
-        assert not any(isinstance(e, ResponseTextDoneEvent) for e in events)
-        assert isinstance(events[1], ResponseOutputItemAddedEvent)
-        tool_event = events[2]
+        assert isinstance(events[0], ResponseOutputItemAddedEvent)
+        assert isinstance(events[1], ResponseContentPartAddedEvent)
+        assert isinstance(events[2], ResponseTextDeltaEvent)
+        assert isinstance(events[3], ResponseTextDoneEvent)
+        assert isinstance(events[4], ResponseContentPartDoneEvent)
+        assert isinstance(events[5], ResponseOutputItemDoneEvent)
+        assert isinstance(events[6], ResponseOutputItemAddedEvent)
+        tool_event = events[7]
         assert isinstance(tool_event, ResponseFunctionCallArgumentsDoneEvent)
         assert tool_event.output_index == 1
         assert tool_event.name == "get_weather"
-        assert isinstance(events[3], ResponseOutputItemDoneEvent)
-        assert events[3].item.call_id == "c1"
+        assert isinstance(events[8], ResponseOutputItemDoneEvent)
+        assert events[8].item.call_id == "c1"
 
     def test_assistant_text_waits_for_pending_reopen_and_drops_confirmed_stale_turn(
         self,
         runtime_config,
         should_listen,
     ):
-        tracker = SpeculativeTurnTracker()
-        service = RealtimeService(should_listen=should_listen, speculative_turns=tracker)
-        conn_id = service.register()
-        service._state(conn_id).runtime_config = runtime_config
-        tracker.observe("turn_1", 0)
+        from tests.reopen_dispatch import pending_dispatch
+
+        service, conn_id, tracker = _speculative_service(runtime_config, should_listen)
+        tracker.start_turn()
         candidate_revision = tracker.begin_reopen_candidate("turn_1", 0)
-        done = Event()
-        result = {}
+        event = AssistantOutputEvent(text="stale", turn_id="turn_1", turn_revision=0)
 
-        def dispatch():
-            result["events"] = service.dispatch_pipeline_event(
-                conn_id,
-                AssistantOutputEvent(text="stale", turn_id="turn_1", turn_revision=0),
-            )
-            done.set()
+        with pending_dispatch(service, conn_id, event) as dispatch:
+            assert tracker.confirm_reopen_candidate("turn_1", 0, candidate_revision)
+            events = dispatch.result(timeout=1.0)
 
-        thread = Thread(target=dispatch)
-        thread.start()
-
-        assert not done.wait(0.05)
-        assert tracker.confirm_reopen_candidate("turn_1", 0, candidate_revision)
-        assert done.wait(1.0)
-        thread.join(timeout=1.0)
-
-        assert result["events"] == []
+        assert events == []
         assert service._state(conn_id).current_response_id is None
+        service.unregister(conn_id)
+
+    def test_new_turn_drops_uncommitted_older_assistant_output(self, runtime_config, should_listen):
+        service, conn_id, tracker = _speculative_service(runtime_config, should_listen)
+        tracker.start_turn()
+        tracker.start_turn()
+
+        events = service.dispatch_pipeline_event(
+            conn_id,
+            AssistantOutputEvent(text="stale", turn_id="turn_1", turn_revision=0),
+        )
+
+        assert events == []
+        assert service._state(conn_id).current_response_id is None
+        assert service._state(conn_id).runtime_config.chat.buffer == []
+        service.unregister(conn_id)
+
+    def test_response_terminal_releases_committed_older_turn(self, runtime_config, should_listen):
+        service, conn_id, tracker = _speculative_service(runtime_config, should_listen)
+        tracker.start_turn()
+
+        events = service.dispatch_pipeline_event(
+            conn_id,
+            AssistantOutputEvent(text="accepted", turn_id="turn_1", turn_revision=0),
+        )
+        tracker.start_turn()
+
+        assert events
+        assert tracker.is_latest("turn_1", 0)
+        assert tracker.is_latest("turn_2", 0)
+
+        service.finish_response(conn_id)
+
+        assert not tracker.is_latest("turn_1", 0)
+        assert not tracker.is_committed("turn_1", 0)
+        assert tracker.is_latest("turn_2", 0)
+        service.unregister(conn_id)
+
+    def test_tool_followup_stays_valid_after_tool_call_response_ends(self, runtime_config, should_listen):
+        tracker = SpeculativeTurnTracker()
+        prompts: Queue = Queue()
+        service = RealtimeService(text_prompt_queue=prompts, should_listen=should_listen, speculative_turns=tracker)
+        conn_id = service.register()
+        dispatch = partial(service.dispatch_pipeline_event, conn_id)
+        service._state(conn_id).runtime_config = runtime_config
+        turn_id, revision = tracker.start_turn()
+        dispatch(TranscriptionCompletedEvent(transcript="Weather?", turn_id=turn_id, turn_revision=revision))
+        request = prompts.get_nowait()
+        call = RealtimeConversationItemFunctionCall(
+            type="function_call", id="fc_1", call_id="call_1", name="lookup", arguments="{}"
+        )
+        runtime_config.chat.add_provisional_generation_items(request.response_key, [call])
+        dispatch(
+            AssistantOutputEvent(
+                response_key=request.response_key,
+                turn_id=turn_id,
+                turn_revision=revision,
+                parts=[
+                    AssistantToolCallPart(
+                        tool={
+                            "type": "function_call",
+                            **call.model_dump(include={"id", "call_id", "name", "arguments"}),
+                        }
+                    )
+                ],
+            ),
+        )
+        dispatch(ResponseGenerationDoneEvent(response_key=request.response_key, call_ids=[call.call_id]))
+        service.finish_response(conn_id, response_key=request.response_key)
+
+        service.handle_conversation_item_create(
+            conn_id,
+            ConversationItemCreateEvent(
+                type="conversation.item.create",
+                item={"type": "function_call_output", "call_id": call.call_id, "output": "sunny"},
+            ),
+        )
+        followup = prompts.get_nowait()
+
+        assert (followup.turn_id, followup.turn_revision) == (turn_id, revision)
+        assert tracker.is_latest(followup.turn_id, followup.turn_revision)
+        assert tracker.begin_reopen_candidate(turn_id, revision) is None
         service.unregister(conn_id)
 
     def test_assistant_text_waits_for_pending_reopen_and_emits_cancelled_reopen(
@@ -3383,34 +4212,21 @@ class TestDispatchPipelineEvent:
         runtime_config,
         should_listen,
     ):
-        tracker = SpeculativeTurnTracker()
-        service = RealtimeService(should_listen=should_listen, speculative_turns=tracker)
-        conn_id = service.register()
-        service._state(conn_id).runtime_config = runtime_config
-        tracker.observe("turn_1", 0)
+        from tests.reopen_dispatch import pending_dispatch
+
+        service, conn_id, tracker = _speculative_service(runtime_config, should_listen)
+        tracker.start_turn()
         candidate_revision = tracker.begin_reopen_candidate("turn_1", 0)
-        done = Event()
-        result = {}
+        event = AssistantOutputEvent(text="latest", turn_id="turn_1", turn_revision=0)
 
-        def dispatch():
-            result["events"] = service.dispatch_pipeline_event(
-                conn_id,
-                AssistantOutputEvent(text="latest", turn_id="turn_1", turn_revision=0),
-            )
-            done.set()
+        with pending_dispatch(service, conn_id, event) as dispatch:
+            tracker.cancel_reopen_candidate("turn_1", candidate_revision)
+            events = dispatch.result(timeout=1.0)
 
-        thread = Thread(target=dispatch)
-        thread.start()
-
-        assert not done.wait(0.05)
-        tracker.cancel_reopen_candidate("turn_1", candidate_revision)
-        assert done.wait(1.0)
-        thread.join(timeout=1.0)
-
-        assert len(result["events"]) == 2
-        assert isinstance(result["events"][0], ResponseCreatedEvent)
-        assert isinstance(result["events"][1], ResponseAudioTranscriptDeltaEvent)
-        assert result["events"][1].delta == "latest"
+        assert len(events) == 4
+        assert isinstance(events[0], ResponseCreatedEvent)
+        assert isinstance(events[3], ResponseAudioTranscriptDeltaEvent)
+        assert events[3].delta == "latest"
         assert tracker.is_committed("turn_1", 0)
         service.unregister(conn_id)
 
@@ -3419,11 +4235,8 @@ class TestDispatchPipelineEvent:
         runtime_config,
         should_listen,
     ):
-        tracker = SpeculativeTurnTracker()
-        service = RealtimeService(should_listen=should_listen, speculative_turns=tracker)
-        conn_id = service.register()
-        service._state(conn_id).runtime_config = runtime_config
-        tracker.observe("turn_1", 0)
+        service, conn_id, tracker = _speculative_service(runtime_config, should_listen)
+        tracker.start_turn()
         candidate_revision = tracker.begin_reopen_candidate("turn_1", 0)
         done = Event()
         result = {}
@@ -3447,223 +4260,187 @@ class TestDispatchPipelineEvent:
         assert service._state(conn_id).response_usage.output_tokens == 5
         service.unregister(conn_id)
 
-    def test_try_dispatch_assistant_text_defers_pending_reopen(self, runtime_config, should_listen):
-        tracker = SpeculativeTurnTracker()
-        service = RealtimeService(should_listen=should_listen, speculative_turns=tracker)
-        conn_id = service.register()
-        service._state(conn_id).runtime_config = runtime_config
-        tracker.observe("turn_1", 0)
-        candidate_revision = tracker.begin_reopen_candidate("turn_1", 0)
+    def test_dispatch_assistant_text_waits_for_reopen_grace(self, runtime_config, should_listen):
+        from tests.reopen_dispatch import pending_dispatch
 
+        service, conn_id, tracker = _speculative_service(runtime_config, should_listen)
+        tracker.start_turn()
+        tracker.start_reopen_grace("turn_1", 0, grace_s=0.2)
         event = AssistantOutputEvent(text="latest", turn_id="turn_1", turn_revision=0)
 
-        assert service.try_dispatch_pipeline_event(conn_id, event) is None
-        assert service._state(conn_id).current_response_id is None
+        with pending_dispatch(service, conn_id, event) as dispatch:
+            assert service._state(conn_id).current_response_id is None
+            events = dispatch.result(timeout=1.0)
 
-        tracker.cancel_reopen_candidate("turn_1", candidate_revision)
-        events = service.try_dispatch_pipeline_event(conn_id, event)
-
-        assert events is not None
-        assert len(events) == 2
+        assert len(events) == 4
         assert isinstance(events[0], ResponseCreatedEvent)
-        assert isinstance(events[1], ResponseAudioTranscriptDeltaEvent)
-        assert events[1].delta == "latest"
+        assert isinstance(events[3], ResponseAudioTranscriptDeltaEvent)
+        assert events[3].delta == "latest"
         assert tracker.is_committed("turn_1", 0)
-        service.unregister(conn_id)
-
-    def test_try_dispatch_assistant_text_defers_reopen_grace(self, runtime_config, should_listen):
-        tracker = SpeculativeTurnTracker()
-        service = RealtimeService(should_listen=should_listen, speculative_turns=tracker)
-        conn_id = service.register()
-        service._state(conn_id).runtime_config = runtime_config
-        tracker.observe("turn_1", 0)
-        tracker.start_reopen_grace("turn_1", 0, grace_s=0.05)
-
-        event = AssistantOutputEvent(text="latest", turn_id="turn_1", turn_revision=0)
-
-        assert service.should_defer_pipeline_event(event)
-        assert service.try_dispatch_pipeline_event(conn_id, event) is None
-        assert service._state(conn_id).current_response_id is None
-
-        sleep(0.06)
-        events = service.try_dispatch_pipeline_event(conn_id, event)
-
-        assert events is not None
-        assert len(events) == 2
-        assert isinstance(events[0], ResponseCreatedEvent)
-        assert isinstance(events[1], ResponseAudioTranscriptDeltaEvent)
-        assert events[1].delta == "latest"
-        assert tracker.is_committed("turn_1", 0)
-        service.unregister(conn_id)
-
-    def test_try_dispatch_token_usage_ignores_pending_reopen(self, runtime_config, should_listen):
-        tracker = SpeculativeTurnTracker()
-        service = RealtimeService(should_listen=should_listen, speculative_turns=tracker)
-        conn_id = service.register()
-        service._state(conn_id).runtime_config = runtime_config
-        tracker.observe("turn_1", 0)
-        candidate_revision = tracker.begin_reopen_candidate("turn_1", 0)
-
-        event = TokenUsageEvent(input_tokens=10, output_tokens=5, turn_id="turn_1", turn_revision=0)
-
-        assert service.try_dispatch_pipeline_event(conn_id, event) == []
-        assert service._state(conn_id).response_usage.input_tokens == 10
-
-        assert tracker.confirm_reopen_candidate("turn_1", 0, candidate_revision)
-        assert service._state(conn_id).response_usage.output_tokens == 5
         service.unregister(conn_id)
 
     # -- partial_transcription --
 
-    def test_partial_transcription_emits_stable_incremental_deltas_for_one_content_part(self, service, conn_id):
-        service.dispatch_pipeline_event(conn_id, SpeechStartedEvent())
-        first = service.dispatch_pipeline_event(
-            conn_id,
-            PartialTranscriptionEvent(delta="hello brave"),
-        )
-        second = service.dispatch_pipeline_event(
-            conn_id,
-            PartialTranscriptionEvent(delta="hello brave new"),
-        )
-        third = service.dispatch_pipeline_event(
-            conn_id,
-            PartialTranscriptionEvent(delta="hello brave new world"),
-        )
+    @pytest.mark.parametrize(
+        "hypotheses",
+        [
+            pytest.param(
+                [
+                    ("hello brave", None),
+                    ("hello brave new", "hello"),
+                    ("hello brave new world", " brave"),
+                ],
+                id="incremental",
+            ),
+            pytest.param(
+                [
+                    ("hello brave", None),
+                    ("hello brave", None),
+                    ("hello brave new", "hello"),
+                ],
+                id="duplicate",
+            ),
+            pytest.param(
+                [
+                    ("Hey can you", None),
+                    ("Hey, can you hear", "Hey can"),
+                    ("Hey, can you hear me?", " you"),
+                ],
+                id="punctuation",
+            ),
+            pytest.param(
+                [
+                    ("Nothing company.", None),
+                    ("Oh, nothing confused me.", None),
+                    ("Oh, nothing confused me. I was", "Oh nothing confused"),
+                ],
+                id="early-correction",
+            ),
+            pytest.param(
+                [
+                    ("The quick", None),
+                    ("The quick brown", "The"),
+                    ("The swift brown", None),
+                    ("The swift brown fox", " swift"),
+                ],
+                id="recovery",
+            ),
+        ],
+    )
+    def test_partial_transcription_deltas(self, dispatch, hypotheses):
+        dispatch(SpeechStartedEvent())
+        for hypothesis, expected in hypotheses:
+            events = dispatch(PartialTranscriptionEvent(delta=hypothesis))
+            if expected is None:
+                assert events == []
+            else:
+                (delta,) = events
+                assert isinstance(delta, ConversationItemInputAudioTranscriptionDeltaEvent)
+                assert delta.content_index == 0
+                assert delta.delta == expected
 
-        assert first == []
-        assert isinstance(second[0], ConversationItemInputAudioTranscriptionDeltaEvent)
-        assert second[0].content_index == 0
-        assert second[0].delta == "hello"
-        assert isinstance(third[0], ConversationItemInputAudioTranscriptionDeltaEvent)
-        assert third[0].content_index == 0
-        assert third[0].delta == " brave"
+    def test_partial_transcription_opted_in_snapshots_emits_snapshots_and_deltas(self, dispatch, service, conn_id):
+        _enable_transcript_snapshots(service, conn_id)
+        started = dispatch(SpeechStartedEvent())
+        item_id = started[0].item_id
 
-    def test_duplicate_partial_does_not_confirm_speculative_words(self, service, conn_id):
-        service.dispatch_pipeline_event(conn_id, SpeechStartedEvent())
-        first = service.dispatch_pipeline_event(
-            conn_id,
-            PartialTranscriptionEvent(delta="hello brave"),
-        )
-        duplicate = service.dispatch_pipeline_event(
-            conn_id,
-            PartialTranscriptionEvent(delta="hello brave"),
-        )
-        extended = service.dispatch_pipeline_event(
-            conn_id,
-            PartialTranscriptionEvent(delta="hello brave new"),
-        )
+        first = dispatch(PartialTranscriptionEvent(delta="hello brave"))
+        second = dispatch(PartialTranscriptionEvent(delta="hello brave new"))
+        third = dispatch(PartialTranscriptionEvent(delta="hello brave new world"))
 
-        assert first == []
+        assert len(first) == 1
+        assert isinstance(first[0], SpeechToSpeechInputAudioTranscriptionSnapshotEvent)
+        assert first[0].item_id == item_id
+        assert first[0].content_index == 0
+        assert first[0].transcript == "hello brave"
+
+        assert len(second) == 2
+        assert isinstance(second[0], SpeechToSpeechInputAudioTranscriptionSnapshotEvent)
+        assert second[0].transcript == "hello brave new"
+        assert isinstance(second[1], ConversationItemInputAudioTranscriptionDeltaEvent)
+        assert second[1].delta == "hello"
+
+        assert len(third) == 2
+        assert isinstance(third[0], SpeechToSpeechInputAudioTranscriptionSnapshotEvent)
+        assert third[0].transcript == "hello brave new world"
+        assert isinstance(third[1], ConversationItemInputAudioTranscriptionDeltaEvent)
+        assert third[1].delta == " brave"
+
+    def test_partial_transcription_opted_in_snapshots_emits_snapshot_when_delta_withheld(
+        self, dispatch, service, conn_id
+    ):
+        _enable_transcript_snapshots(service, conn_id)
+        dispatch(SpeechStartedEvent())
+
+        first = dispatch(PartialTranscriptionEvent(delta="Nothing company."))
+        revised = dispatch(PartialTranscriptionEvent(delta="Oh, nothing confused me."))
+        extended = dispatch(PartialTranscriptionEvent(delta="Oh, nothing confused me. I was"))
+
+        assert len(first) == 1
+        assert isinstance(first[0], SpeechToSpeechInputAudioTranscriptionSnapshotEvent)
+        assert first[0].transcript == "Nothing company."
+
+        assert len(revised) == 1
+        assert isinstance(revised[0], SpeechToSpeechInputAudioTranscriptionSnapshotEvent)
+        assert revised[0].transcript == "Oh, nothing confused me."
+
+        assert len(extended) == 2
+        assert isinstance(extended[0], SpeechToSpeechInputAudioTranscriptionSnapshotEvent)
+        assert extended[0].transcript == "Oh, nothing confused me. I was"
+        assert isinstance(extended[1], ConversationItemInputAudioTranscriptionDeltaEvent)
+        assert extended[1].delta == "Oh nothing confused"
+
+    def test_partial_transcription_opted_in_duplicate_does_not_emit_duplicate_snapshot(
+        self, dispatch, service, conn_id
+    ):
+        _enable_transcript_snapshots(service, conn_id)
+        dispatch(SpeechStartedEvent())
+
+        first = dispatch(PartialTranscriptionEvent(delta="hello brave"))
+        duplicate = dispatch(PartialTranscriptionEvent(delta="hello brave"))
+
+        assert len(first) == 1
+        assert isinstance(first[0], SpeechToSpeechInputAudioTranscriptionSnapshotEvent)
         assert duplicate == []
-        assert extended[0].delta == "hello"
 
-    def test_punctuation_revision_does_not_block_later_stable_deltas(self, service, conn_id):
-        service.dispatch_pipeline_event(conn_id, SpeechStartedEvent())
+    def test_overlapping_items_route_snapshots_by_item_id(self, dispatch, service, conn_id):
+        _enable_transcript_snapshots(service, conn_id)
+        first_started = dispatch(SpeechStartedEvent(turn_id="turn_1"))
+        item1_id = first_started[0].item_id
 
-        first = service.dispatch_pipeline_event(
-            conn_id,
-            PartialTranscriptionEvent(delta="Hey can you"),
-        )
-        second = service.dispatch_pipeline_event(
-            conn_id,
-            PartialTranscriptionEvent(delta="Hey, can you hear"),
-        )
-        third = service.dispatch_pipeline_event(
-            conn_id,
-            PartialTranscriptionEvent(delta="Hey, can you hear me?"),
-        )
+        second_started = dispatch(SpeechStartedEvent(turn_id="turn_2"))
+        item2_id = second_started[0].item_id
 
-        assert first == []
-        assert second[0].delta == "Hey can"
-        assert third[0].delta == " you"
+        p1 = dispatch(PartialTranscriptionEvent(delta="hello item 1", turn_id="turn_1"))
+        p2 = dispatch(PartialTranscriptionEvent(delta="world item 2", turn_id="turn_2"))
 
-    def test_early_word_revision_is_replaced_before_it_reaches_the_wire(self, service, conn_id):
-        service.dispatch_pipeline_event(conn_id, SpeechStartedEvent())
+        assert p1[0].item_id == item1_id
+        assert p1[0].transcript == "hello item 1"
+        assert p2[0].item_id == item2_id
+        assert p2[0].transcript == "world item 2"
 
-        wrong = service.dispatch_pipeline_event(
-            conn_id,
-            PartialTranscriptionEvent(delta="Nothing company."),
-        )
-        correction = service.dispatch_pipeline_event(
-            conn_id,
-            PartialTranscriptionEvent(delta="Oh, nothing confused me."),
-        )
-        extended = service.dispatch_pipeline_event(
-            conn_id,
-            PartialTranscriptionEvent(delta="Oh, nothing confused me. I was"),
-        )
+    def test_new_input_item_resets_partial_transcription_delta(self, dispatch):
+        first_started = dispatch(SpeechStartedEvent(turn_id="turn_1"))
+        dispatch(PartialTranscriptionEvent(delta="hello", turn_id="turn_1"))
 
-        assert wrong == []
-        assert correction == []
-        assert extended[0].delta == "Oh nothing confused"
-
-    def test_stabilizer_resumes_after_one_incompatible_hypothesis(self, service, conn_id):
-        service.dispatch_pipeline_event(conn_id, SpeechStartedEvent())
-        service.dispatch_pipeline_event(conn_id, PartialTranscriptionEvent(delta="The quick"))
-        committed = service.dispatch_pipeline_event(
-            conn_id,
-            PartialTranscriptionEvent(delta="The quick brown"),
-        )
-        revised = service.dispatch_pipeline_event(
-            conn_id,
-            PartialTranscriptionEvent(delta="The swift brown"),
-        )
-        recovered = service.dispatch_pipeline_event(
-            conn_id,
-            PartialTranscriptionEvent(delta="The swift brown fox"),
-        )
-
-        assert committed[0].delta == "The"
-        assert revised == []
-        assert recovered[0].delta == " swift"
-
-    def test_new_input_item_resets_partial_transcription_delta(self, service, conn_id):
-        first_started = service.dispatch_pipeline_event(conn_id, SpeechStartedEvent(turn_id="turn_1"))
-        service.dispatch_pipeline_event(
-            conn_id,
-            PartialTranscriptionEvent(delta="hello", turn_id="turn_1"),
-        )
-
-        second_started = service.dispatch_pipeline_event(conn_id, SpeechStartedEvent(turn_id="turn_2"))
-        service.dispatch_pipeline_event(
-            conn_id,
-            PartialTranscriptionEvent(delta="new item", turn_id="turn_2"),
-        )
-        second_partial = service.dispatch_pipeline_event(
-            conn_id,
-            PartialTranscriptionEvent(delta="new item text", turn_id="turn_2"),
-        )
+        second_started = dispatch(SpeechStartedEvent(turn_id="turn_2"))
+        dispatch(PartialTranscriptionEvent(delta="new item", turn_id="turn_2"))
+        second_partial = dispatch(PartialTranscriptionEvent(delta="new item text", turn_id="turn_2"))
 
         assert first_started[0].item_id != second_started[0].item_id
         assert second_partial[0].delta == "new"
         assert second_partial[0].content_index == 0
 
-    def test_reopened_completed_turn_starts_a_new_transcription_item(self, service, conn_id):
-        first_started = service.dispatch_pipeline_event(
-            conn_id,
-            SpeechStartedEvent(turn_id="turn_1", turn_revision=0),
-        )
-        service.dispatch_pipeline_event(
-            conn_id,
-            PartialTranscriptionEvent(delta="hello", turn_id="turn_1", turn_revision=0),
-        )
-        service.dispatch_pipeline_event(
-            conn_id,
-            TranscriptionCompletedEvent(transcript="hello", turn_id="turn_1", turn_revision=0),
-        )
+    def test_reopened_completed_turn_starts_a_new_transcription_item(self, dispatch):
+        first_started = dispatch(SpeechStartedEvent(turn_id="turn_1", turn_revision=0))
+        dispatch(PartialTranscriptionEvent(delta="hello", turn_id="turn_1", turn_revision=0))
+        dispatch(TranscriptionCompletedEvent(transcript="hello", turn_id="turn_1", turn_revision=0))
 
-        reopened = service.dispatch_pipeline_event(
-            conn_id,
-            SpeechStartedEvent(turn_id="turn_1", turn_revision=1, reopened=True),
+        reopened = dispatch(SpeechStartedEvent(turn_id="turn_1", turn_revision=1, reopened=True))
+        first_reopened_partial = dispatch(
+            PartialTranscriptionEvent(delta="hello again", turn_id="turn_1", turn_revision=1)
         )
-        first_reopened_partial = service.dispatch_pipeline_event(
-            conn_id,
-            PartialTranscriptionEvent(delta="hello again", turn_id="turn_1", turn_revision=1),
-        )
-        continued = service.dispatch_pipeline_event(
-            conn_id,
-            PartialTranscriptionEvent(delta="hello again friend", turn_id="turn_1", turn_revision=1),
-        )
+        continued = dispatch(PartialTranscriptionEvent(delta="hello again friend", turn_id="turn_1", turn_revision=1))
 
         assert reopened[0].item_id != first_started[0].item_id
         assert first_reopened_partial == []
@@ -3671,76 +4448,37 @@ class TestDispatchPipelineEvent:
         assert continued[0].delta == "hello"
         assert continued[0].content_index == 0
 
-    def test_completed_input_item_does_not_emit_later_deltas(self, service, conn_id):
-        service.dispatch_pipeline_event(conn_id, SpeechStartedEvent(turn_id="turn_1"))
-        service.dispatch_pipeline_event(
-            conn_id,
-            PartialTranscriptionEvent(delta="hello", turn_id="turn_1"),
-        )
-        service.dispatch_pipeline_event(
-            conn_id,
-            TranscriptionCompletedEvent(transcript="hello", turn_id="turn_1"),
-        )
+    def test_completed_input_item_does_not_emit_later_deltas(self, dispatch):
+        dispatch(SpeechStartedEvent(turn_id="turn_1"))
+        dispatch(PartialTranscriptionEvent(delta="hello", turn_id="turn_1"))
+        dispatch(TranscriptionCompletedEvent(transcript="hello", turn_id="turn_1"))
 
-        events = service.dispatch_pipeline_event(
-            conn_id,
-            PartialTranscriptionEvent(delta="hello again", turn_id="turn_1"),
-        )
+        events = dispatch(PartialTranscriptionEvent(delta="hello again", turn_id="turn_1"))
 
         assert events == []
 
-    def test_idless_partial_after_completion_does_not_borrow_assistant_item(self, service, conn_id):
-        service.dispatch_pipeline_event(conn_id, SpeechStartedEvent())
-        service.dispatch_pipeline_event(
-            conn_id,
-            TranscriptionCompletedEvent(transcript="hello"),
-        )
+    def test_idless_partial_after_completion_does_not_borrow_assistant_item(self, dispatch, service, conn_id):
+        dispatch(SpeechStartedEvent())
+        dispatch(TranscriptionCompletedEvent(transcript="hello"))
         service.response._ensure_response(conn_id)
         assistant_item_id = service._state(conn_id).current_item_id
 
-        events = service.dispatch_pipeline_event(
-            conn_id,
-            PartialTranscriptionEvent(delta="late"),
-        )
+        events = dispatch(PartialTranscriptionEvent(delta="late"))
 
         assert events == []
         assert service._state(conn_id).current_item_id == assistant_item_id
         assert assistant_item_id not in service._state(conn_id).input_items
 
-    def test_late_completion_and_overlapping_partial_keep_originating_item(self, service, conn_id):
-        first_started = service.dispatch_pipeline_event(
-            conn_id,
-            SpeechStartedEvent(turn_id="turn_1"),
-        )
-        service.dispatch_pipeline_event(
-            conn_id,
-            PartialTranscriptionEvent(delta="hello", turn_id="turn_1"),
-        )
-        service.dispatch_pipeline_event(
-            conn_id,
-            SpeechStoppedEvent(duration_s=1.0, turn_id="turn_1"),
-        )
+    def test_late_completion_and_overlapping_partial_keep_originating_item(self, dispatch, service, conn_id):
+        first_started = dispatch(SpeechStartedEvent(turn_id="turn_1"))
+        dispatch(PartialTranscriptionEvent(delta="hello", turn_id="turn_1"))
+        dispatch(SpeechStoppedEvent(duration_s=1.0, turn_id="turn_1"))
 
-        second_started = service.dispatch_pipeline_event(
-            conn_id,
-            SpeechStartedEvent(turn_id="turn_2"),
-        )
-        first_second_partial = service.dispatch_pipeline_event(
-            conn_id,
-            PartialTranscriptionEvent(delta="world today", turn_id="turn_2"),
-        )
-        late_first_completion = service.dispatch_pipeline_event(
-            conn_id,
-            TranscriptionCompletedEvent(transcript="hello", turn_id="turn_1"),
-        )
-        second_second_partial = service.dispatch_pipeline_event(
-            conn_id,
-            PartialTranscriptionEvent(delta="world today again", turn_id="turn_2"),
-        )
-        third_second_partial = service.dispatch_pipeline_event(
-            conn_id,
-            PartialTranscriptionEvent(delta="world today again please", turn_id="turn_2"),
-        )
+        second_started = dispatch(SpeechStartedEvent(turn_id="turn_2"))
+        first_second_partial = dispatch(PartialTranscriptionEvent(delta="world today", turn_id="turn_2"))
+        late_first_completion = dispatch(TranscriptionCompletedEvent(transcript="hello", turn_id="turn_1"))
+        second_second_partial = dispatch(PartialTranscriptionEvent(delta="world today again", turn_id="turn_2"))
+        third_second_partial = dispatch(PartialTranscriptionEvent(delta="world today again please", turn_id="turn_2"))
 
         first_item_id = first_started[0].item_id
         second_item_id = second_started[0].item_id
@@ -3756,20 +4494,11 @@ class TestDispatchPipelineEvent:
         assert first_item_id not in input_items
         assert input_items[second_item_id].transcript_prefix == "world today"
 
-    def test_metadata_less_completion_keeps_the_current_input_item(self, service, conn_id):
-        started = service.dispatch_pipeline_event(
-            conn_id,
-            SpeechStartedEvent(turn_id="turn_1", turn_revision=0),
-        )
-        service.dispatch_pipeline_event(
-            conn_id,
-            PartialTranscriptionEvent(delta="current", turn_id="turn_1", turn_revision=0),
-        )
+    def test_metadata_less_completion_keeps_the_current_input_item(self, dispatch, service, conn_id):
+        started = dispatch(SpeechStartedEvent(turn_id="turn_1", turn_revision=0))
+        dispatch(PartialTranscriptionEvent(delta="current", turn_id="turn_1", turn_revision=0))
 
-        completed = service.dispatch_pipeline_event(
-            conn_id,
-            TranscriptionCompletedEvent(transcript="metadata-less"),
-        )
+        completed = dispatch(TranscriptionCompletedEvent(transcript="metadata-less"))
 
         current_item_id = started[0].item_id
         state = service._state(conn_id)
@@ -3782,13 +4511,13 @@ class TestDispatchPipelineEvent:
 
     def test_transcription_completed_without_speech_start_preserves_legacy_fallback(
         self,
+        dispatch,
         service,
         conn_id,
         runtime_config,
         text_prompt_queue,
     ):
-        events = service.dispatch_pipeline_event(
-            conn_id,
+        events = dispatch(
             TranscriptionCompletedEvent(
                 transcript="standalone final",
                 turn_id="turn_1",
@@ -3806,16 +4535,10 @@ class TestDispatchPipelineEvent:
         assert request.turn_id == "turn_1"
         assert request.turn_revision == 2
 
-    def test_transcription_completed_emits_event(self, service, conn_id):
-        service.dispatch_pipeline_event(conn_id, SpeechStartedEvent())
-        service.dispatch_pipeline_event(
-            conn_id,
-            SpeechStoppedEvent(duration_s=3.2),
-        )
-        events = service.dispatch_pipeline_event(
-            conn_id,
-            TranscriptionCompletedEvent(transcript="hello world"),
-        )
+    def test_transcription_completed_emits_event(self, dispatch, service, conn_id):
+        dispatch(SpeechStartedEvent())
+        dispatch(SpeechStoppedEvent(duration_s=3.2))
+        events = dispatch(TranscriptionCompletedEvent(transcript="hello world"))
         assert len(events) == 1
         evt = events[0]
         assert isinstance(evt, ConversationItemInputAudioTranscriptionCompletedEvent)
@@ -3827,23 +4550,17 @@ class TestDispatchPipelineEvent:
 
     def test_audio_input_completed_marks_response_pending_and_preserves_duration(
         self,
+        dispatch,
         service,
         conn_id,
         runtime_config,
         text_prompt_queue,
     ):
         audio = np.zeros(40000, dtype=np.float32)
-        started = service.dispatch_pipeline_event(
-            conn_id,
-            SpeechStartedEvent(turn_id="turn_1", turn_revision=0),
-        )
-        service.dispatch_pipeline_event(
-            conn_id,
-            SpeechStoppedEvent(duration_s=2.5, turn_id="turn_1", turn_revision=0),
-        )
+        started = dispatch(SpeechStartedEvent(turn_id="turn_1", turn_revision=0))
+        dispatch(SpeechStoppedEvent(duration_s=2.5, turn_id="turn_1", turn_revision=0))
 
-        events = service.dispatch_pipeline_event(
-            conn_id,
+        events = dispatch(
             AudioInputCompletedEvent(
                 audio=audio,
                 audio_sample_rate=16000,
@@ -3875,73 +4592,86 @@ class TestDispatchPipelineEvent:
         assert state.input_audio_duration_s == 0.0
         assert state.response_usage.audio_duration_s == 2.5
 
+    @pytest.mark.parametrize("tracked", [False, True])
     def test_empty_transcription_completed_emits_event_without_response(
-        self,
-        service,
-        conn_id,
-        runtime_config,
-        text_prompt_queue,
+        self, dispatch, service, conn_id, runtime_config, text_prompt_queue, tracked
     ):
-        service.dispatch_pipeline_event(conn_id, SpeechStartedEvent())
-        service.dispatch_pipeline_event(
-            conn_id,
-            SpeechStoppedEvent(duration_s=1.1),
-        )
-        events = service.dispatch_pipeline_event(
-            conn_id,
-            TranscriptionCompletedEvent(transcript="", language_code="en"),
-        )
+        tracker = SpeculativeTurnTracker() if tracked else None
+        service.speculative_turns = tracker
+        turn = {"turn_id": "turn_1", "turn_revision": 0} if tracked else {}
+        if tracker is not None:
+            tracker.speech_started(0)
+        started = dispatch(SpeechStartedEvent(**turn))
+        if tracker is not None:
+            tracker.segment_finalized(1100)
+        dispatch(SpeechStoppedEvent(duration_s=1.1, **turn))
+        events = dispatch(TranscriptionCompletedEvent(transcript="", language_code="en", **turn))
 
-        assert len(events) == 1
-        evt = events[0]
+        assert len(events) == (4 if tracked else 1)
+        evt = events[-1]
         assert isinstance(evt, ConversationItemInputAudioTranscriptionCompletedEvent)
+        assert evt.item_id == started[0].item_id
         assert evt.transcript == ""
         assert evt.usage.seconds == 1.1
         assert text_prompt_queue.empty()
         assert runtime_config.chat.buffer == []
-        assert service._state(conn_id).response_pending is False
+        state = service._state(conn_id)
+        assert state.response_pending is False
+        assert state.input_items == {}
+        if tracker is not None:
+            assert tracker.phase == TurnPhase.CLOSED
+            assert tracker._committed == set()
+            assert tracker.begin_reopen_candidate("turn_1", 0) is None
 
-    def test_revised_transcription_replaces_speculative_user_message(self, runtime_config, should_listen):
+    @pytest.mark.parametrize("previous_turn", [False, True])
+    def test_revised_transcription_replaces_speculative_user_message(
+        self, runtime_config, should_listen, previous_turn
+    ):
         text_prompt_queue = Queue()
-        tracker = SpeculativeTurnTracker()
-        service = RealtimeService(
-            text_prompt_queue=text_prompt_queue,
-            should_listen=should_listen,
-            speculative_turns=tracker,
-        )
-        conn_id = service.register()
-        service._state(conn_id).runtime_config = runtime_config
+        service, conn_id, tracker = _speculative_service(runtime_config, should_listen, text_prompt_queue)
+        if previous_turn:
+            tracker.start_turn()
+            service.dispatch_pipeline_event(
+                conn_id, TranscriptionCompletedEvent(transcript="previous turn", turn_id="turn_1", turn_revision=0)
+            )
+            text_prompt_queue.get_nowait()
+            service.close_pending_responses(conn_id)
+        turn_id, revision = tracker.start_turn()
+        assert revision == 0
 
         service.dispatch_pipeline_event(
             conn_id,
-            SpeechStartedEvent(turn_id="turn_1", turn_revision=0),
+            SpeechStartedEvent(turn_id=turn_id, turn_revision=0),
         )
         service.dispatch_pipeline_event(
             conn_id,
-            SpeechStoppedEvent(duration_s=1.0, turn_id="turn_1", turn_revision=0),
+            SpeechStoppedEvent(duration_s=1.0, turn_id=turn_id, turn_revision=0),
         )
         service.dispatch_pipeline_event(
             conn_id,
-            TranscriptionCompletedEvent(transcript="hello", turn_id="turn_1", turn_revision=0),
+            TranscriptionCompletedEvent(transcript="hello", turn_id=turn_id, turn_revision=0),
         )
 
-        tracker.observe("turn_1", 1)
+        reopen(tracker, turn_id)
         service.dispatch_pipeline_event(
             conn_id,
-            SpeechStartedEvent(turn_id="turn_1", turn_revision=1, reopened=True),
+            SpeechStartedEvent(turn_id=turn_id, turn_revision=1, reopened=True),
         )
         service.dispatch_pipeline_event(
             conn_id,
-            SpeechStoppedEvent(duration_s=2.0, turn_id="turn_1", turn_revision=1),
+            SpeechStoppedEvent(duration_s=2.0, turn_id=turn_id, turn_revision=1),
         )
         service.dispatch_pipeline_event(
             conn_id,
-            TranscriptionCompletedEvent(transcript="hello again", turn_id="turn_1", turn_revision=1),
+            TranscriptionCompletedEvent(transcript="hello again", turn_id=turn_id, turn_revision=1),
         )
 
         user_items = [item for item in runtime_config.chat.buffer if getattr(item, "role", None) == "user"]
-        assert len(user_items) == 1
-        assert user_items[0].content[0].text == "hello again"
+        assert [item.content[0].text for item in user_items] == (
+            ["previous turn", "hello again"] if previous_turn else ["hello again"]
+        )
+        assert set(service._state(conn_id).input_turn_accounting) == {turn_id}
+        assert service.response_input_turn(conn_id)[:2] == (turn_id, 1)
         first_req = text_prompt_queue.get_nowait()
         second_req = text_prompt_queue.get_nowait()
         assert first_req.turn_revision == 0
@@ -3951,14 +4681,8 @@ class TestDispatchPipelineEvent:
 
     def test_empty_revised_transcription_removes_speculative_user_message(self, runtime_config, should_listen):
         text_prompt_queue = Queue()
-        tracker = SpeculativeTurnTracker()
-        service = RealtimeService(
-            text_prompt_queue=text_prompt_queue,
-            should_listen=should_listen,
-            speculative_turns=tracker,
-        )
-        conn_id = service.register()
-        service._state(conn_id).runtime_config = runtime_config
+        service, conn_id, tracker = _speculative_service(runtime_config, should_listen, text_prompt_queue)
+        assert tracker.start_turn() == ("turn_1", 0)
 
         service.dispatch_pipeline_event(
             conn_id,
@@ -3973,7 +4697,7 @@ class TestDispatchPipelineEvent:
             TranscriptionCompletedEvent(transcript="hello", turn_id="turn_1", turn_revision=0),
         )
 
-        tracker.observe("turn_1", 1)
+        reopen(tracker)
         service.dispatch_pipeline_event(
             conn_id,
             SpeechStartedEvent(turn_id="turn_1", turn_revision=1, reopened=True),
@@ -3997,14 +4721,8 @@ class TestDispatchPipelineEvent:
 
     def test_empty_first_revision_tracks_audio_for_later_nonempty_reopen(self, runtime_config, should_listen):
         text_prompt_queue = Queue()
-        tracker = SpeculativeTurnTracker()
-        service = RealtimeService(
-            text_prompt_queue=text_prompt_queue,
-            should_listen=should_listen,
-            speculative_turns=tracker,
-        )
-        conn_id = service.register()
-        service._state(conn_id).runtime_config = runtime_config
+        service, conn_id, tracker = _speculative_service(runtime_config, should_listen, text_prompt_queue)
+        assert tracker.start_turn() == ("turn_1", 0)
 
         service.dispatch_pipeline_event(
             conn_id,
@@ -4014,12 +4732,14 @@ class TestDispatchPipelineEvent:
             conn_id,
             SpeechStoppedEvent(duration_s=1.0, turn_id="turn_1", turn_revision=0),
         )
+        tracker.start_reopen_grace("turn_1", 0, 10.0)
         service.dispatch_pipeline_event(
             conn_id,
             TranscriptionCompletedEvent(transcript="", turn_id="turn_1", turn_revision=0),
         )
 
-        tracker.observe("turn_1", 1)
+        candidate = tracker.begin_reopen_candidate("turn_1", 0)
+        assert tracker.confirm_reopen_candidate("turn_1", 0, candidate)
         service.dispatch_pipeline_event(
             conn_id,
             SpeechStartedEvent(turn_id="turn_1", turn_revision=1, reopened=True),
@@ -4048,14 +4768,8 @@ class TestDispatchPipelineEvent:
         should_listen,
     ):
         text_prompt_queue = Queue()
-        tracker = SpeculativeTurnTracker()
-        service = RealtimeService(
-            text_prompt_queue=text_prompt_queue,
-            should_listen=should_listen,
-            speculative_turns=tracker,
-        )
-        conn_id = service.register()
-        service._state(conn_id).runtime_config = runtime_config
+        service, conn_id, tracker = _speculative_service(runtime_config, should_listen, text_prompt_queue)
+        assert tracker.start_turn() == ("turn_1", 0)
 
         first_started = service.dispatch_pipeline_event(
             conn_id,
@@ -4070,7 +4784,7 @@ class TestDispatchPipelineEvent:
             SpeechStoppedEvent(duration_s=1.0, turn_id="turn_1", turn_revision=0),
         )
 
-        tracker.observe("turn_1", 1)
+        reopen(tracker)
         second_started = service.dispatch_pipeline_event(
             conn_id,
             SpeechStartedEvent(turn_id="turn_1", turn_revision=1, reopened=True),
@@ -4095,11 +4809,26 @@ class TestDispatchPipelineEvent:
         )
 
         item_id = first_started[0].item_id
-        assert second_started[0].item_id == item_id
+        assert second_started == []
         assert first_reopened_partial == []
         assert second_partial[0].item_id == item_id
         assert second_partial[0].delta == "hello"
-        assert completed[0].item_id == item_id
+        # The turn is still speculative, so its user item is not published yet.
+        assert completed == []
+        committed = service.dispatch_pipeline_event(
+            conn_id,
+            AssistantOutputEvent(text="hi", turn_id="turn_1", turn_revision=1),
+        )
+        assert [event.type for event in committed[:4]] == [
+            "input_audio_buffer.speech_stopped",
+            "input_audio_buffer.committed",
+            "conversation.item.created",
+            "conversation.item.input_audio_transcription.completed",
+        ]
+        assert committed[0].item_id == item_id
+        assert committed[1].item_id == item_id
+        assert committed[2].item.id == item_id
+        assert committed[3].item_id == item_id
         state = service._state(conn_id)
         assert item_id not in state.input_items
         assert state.current_input_item_id is None
@@ -4114,15 +4843,9 @@ class TestDispatchPipelineEvent:
 
     def test_stale_transcription_revision_is_ignored(self, runtime_config, should_listen):
         text_prompt_queue = Queue()
-        tracker = SpeculativeTurnTracker()
-        service = RealtimeService(
-            text_prompt_queue=text_prompt_queue,
-            should_listen=should_listen,
-            speculative_turns=tracker,
-        )
-        conn_id = service.register()
-        service._state(conn_id).runtime_config = runtime_config
-        tracker.observe("turn_1", 1)
+        service, conn_id, tracker = _speculative_service(runtime_config, should_listen, text_prompt_queue)
+        tracker.start_turn()
+        reopen(tracker)
 
         events = service.dispatch_pipeline_event(
             conn_id,
@@ -4138,14 +4861,8 @@ class TestDispatchPipelineEvent:
 
     def test_stale_assistant_text_dropped_after_unanswered_reopen(self, runtime_config, should_listen):
         text_prompt_queue = Queue()
-        tracker = SpeculativeTurnTracker()
-        service = RealtimeService(
-            text_prompt_queue=text_prompt_queue,
-            should_listen=should_listen,
-            speculative_turns=tracker,
-        )
-        conn_id = service.register()
-        service._state(conn_id).runtime_config = runtime_config
+        service, conn_id, tracker = _speculative_service(runtime_config, should_listen, text_prompt_queue)
+        assert tracker.start_turn() == ("turn_1", 0)
 
         service.dispatch_pipeline_event(
             conn_id,
@@ -4194,12 +4911,76 @@ class TestDispatchPipelineEvent:
 
     # -- response_failed --
 
-    def test_response_failed_emits_error_and_failed_done(self, service, conn_id):
-        service.response._ensure_response(conn_id)
-        events = service.dispatch_pipeline_event(
-            conn_id,
-            ResponseFailedEvent(message="input must not be empty"),
+    @pytest.mark.parametrize("response_key", [None, "old-response"])
+    def test_new_turn_drops_uncommitted_older_failure(self, dispatch, service, conn_id, response_key):
+        tracker = SpeculativeTurnTracker()
+        service.speculative_turns = tracker
+        turn_id, revision = tracker.start_turn()
+        dispatch(TranscriptionCompletedEvent(transcript="first question", turn_id=turn_id, turn_revision=revision))
+        assert service._state(conn_id).response_pending
+        tracker.start_turn()
+
+        events = dispatch(
+            ResponseFailedEvent(
+                message="obsolete failure", response_key=response_key, turn_id=turn_id, turn_revision=revision
+            ),
         )
+
+        assert events == []
+        state = service._state(conn_id)
+        assert state.current_response_id is None
+        assert not state.response_failed
+        assert service.get_usage()["total_errors"] == 0
+
+    @pytest.mark.parametrize("advance_turn", [False, True])
+    def test_relevant_turn_failure_remains_visible(self, dispatch, service, conn_id, advance_turn):
+        tracker = SpeculativeTurnTracker()
+        service.speculative_turns = tracker
+        turn_id, revision = tracker.start_turn()
+        dispatch(
+            AssistantOutputEvent(text="partial", response_key="response-1", turn_id=turn_id, turn_revision=revision)
+        )
+        if advance_turn:
+            tracker.start_turn()
+
+        events = dispatch(
+            ResponseFailedEvent(
+                message="provider failed", response_key="response-1", turn_id=turn_id, turn_revision=revision
+            ),
+        )
+
+        assert any(isinstance(event, RealtimeErrorEvent) for event in events)
+        done = service.finish_response(conn_id, response_key="response-1")
+        assert done[-1].response.status == "failed"
+
+    @pytest.mark.parametrize("confirm_reopen", [False, True])
+    def test_response_failure_waits_for_reopen_decision(self, service, conn_id, confirm_reopen):
+        from tests.reopen_dispatch import pending_dispatch
+
+        tracker = SpeculativeTurnTracker()
+        service.speculative_turns = tracker
+        turn_id, revision = tracker.start_turn()
+        candidate = tracker.begin_reopen_candidate(turn_id, revision)
+        failure = ResponseFailedEvent(
+            message="provider failed", response_key="response-1", turn_id=turn_id, turn_revision=revision
+        )
+
+        with pending_dispatch(service, conn_id, failure) as dispatch:
+            assert service._state(conn_id).current_response_id is None
+            if confirm_reopen:
+                assert tracker.confirm_reopen_candidate(turn_id, revision, candidate)
+            else:
+                tracker.cancel_reopen_candidate(turn_id, candidate)
+            events = dispatch.result(timeout=1.0)
+
+        if confirm_reopen:
+            assert events == []
+        else:
+            assert [event.type for event in events] == ["response.created", "error"]
+
+    def test_response_failed_emits_error_and_failed_done(self, dispatch, service, conn_id):
+        service.response._ensure_response(conn_id)
+        events = dispatch(ResponseFailedEvent(message="input must not be empty"))
         # A top-level error carries the reason; the audio terminal closes the response.
         err = events[0]
         assert isinstance(err, RealtimeErrorEvent)
@@ -4229,13 +5010,13 @@ class TestDispatchPipelineEvent:
 
         assert f"Response failed: {reason}" in caplog.text
 
-    def test_failed_text_only_response_emits_text_done(self, service, conn_id):
+    def test_failed_text_only_response_emits_text_done(self, dispatch, service, conn_id):
         from openai.types.realtime.realtime_response_create_params import RealtimeResponseCreateParams
 
         state = service._state(conn_id)
         state.current_response_params = RealtimeResponseCreateParams(output_modalities=["text"])
-        service.dispatch_pipeline_event(conn_id, AssistantOutputEvent(text="partial"))
-        service.dispatch_pipeline_event(conn_id, ResponseFailedEvent(message="provider failed"))
+        dispatch(AssistantOutputEvent(text="partial"))
+        dispatch(ResponseFailedEvent(message="provider failed"))
 
         events = service.finish_response(conn_id)
 
@@ -4246,24 +5027,14 @@ class TestDispatchPipelineEvent:
         assert response_done.response.output[0].status == "incomplete"
         assert response_done.response.status_details.error.type == "response_failed"
 
-    def test_response_failure_suppresses_late_assistant_content(self, service, conn_id):
+    def test_response_failure_suppresses_late_assistant_content(self, dispatch, service, conn_id):
         response_key = "response-1"
         service.response._ensure_response(conn_id, response_key)
-        service.dispatch_pipeline_event(
-            conn_id,
-            ResponseFailedEvent(message="speech provider failed", response_key=response_key),
-        )
+        dispatch(ResponseFailedEvent(message="speech provider failed", response_key=response_key))
 
+        assert dispatch(AssistantOutputEvent(text="never synthesized", response_key=response_key)) == []
         assert (
-            service.dispatch_pipeline_event(
-                conn_id,
-                AssistantOutputEvent(text="never synthesized", response_key=response_key),
-            )
-            == []
-        )
-        assert (
-            service.dispatch_pipeline_event(
-                conn_id,
+            dispatch(
                 AssistantToolCallReadyEvent(
                     part=AssistantToolCallPart(
                         tool={
@@ -4279,10 +5050,7 @@ class TestDispatchPipelineEvent:
             )
             == []
         )
-        service.dispatch_pipeline_event(
-            conn_id,
-            TokenUsageEvent(input_tokens=3, output_tokens=2, response_key=response_key),
-        )
+        dispatch(TokenUsageEvent(input_tokens=3, output_tokens=2, response_key=response_key))
 
         state = service._state(conn_id)
         assert state.pending_text_outputs == []
@@ -4292,9 +5060,8 @@ class TestDispatchPipelineEvent:
         done = service.finish_response(conn_id, response_key=response_key)
         assert done[-1].response.status == "failed"
 
-    def test_response_failed_while_pending_emits_error_and_failed_done(self, service, conn_id):
-        service.dispatch_pipeline_event(
-            conn_id,
+    def test_response_failed_while_pending_emits_error_and_failed_done(self, dispatch, service, conn_id):
+        dispatch(
             AudioInputCompletedEvent(
                 audio=np.zeros(1600, dtype=np.float32),
                 audio_duration_s=0.1,
@@ -4302,10 +5069,7 @@ class TestDispatchPipelineEvent:
         )
         assert service._state(conn_id).response_pending is True
 
-        events = service.dispatch_pipeline_event(
-            conn_id,
-            ResponseFailedEvent(message="provider rejected audio"),
-        )
+        events = dispatch(ResponseFailedEvent(message="provider rejected audio"))
 
         assert [event.type for event in events] == [
             "response.created",
@@ -4325,23 +5089,19 @@ class TestDispatchPipelineEvent:
         assert state.response_pending is False
         assert state.in_response is False
 
-    def test_response_failed_without_active_response_is_noop(self, service, conn_id):
+    def test_response_failed_without_active_response_is_noop(self, dispatch):
         # No active response (e.g. already closed): nothing to fail, emit nothing.
-        events = service.dispatch_pipeline_event(
-            conn_id,
-            ResponseFailedEvent(message="too late"),
-        )
+        events = dispatch(ResponseFailedEvent(message="too late"))
         assert events == []
 
-    def test_keyed_response_failure_survives_previous_response_completion(self, service, conn_id):
+    def test_keyed_response_failure_survives_previous_response_completion(self, dispatch, service, conn_id):
         service.response._ensure_response(conn_id, "first")
         service._state(conn_id).response_pending = True
 
         service.finish_response(conn_id, response_key="first")
         assert service._state(conn_id).response_pending is False
 
-        events = service.dispatch_pipeline_event(
-            conn_id,
+        events = dispatch(
             ResponseFailedEvent(
                 message="second response failed",
                 response_key="second",
@@ -4360,10 +5120,10 @@ class TestDispatchPipelineEvent:
 
     # -- unknown --
 
-    def test_unknown_type_returns_empty(self, service, conn_id):
+    def test_unknown_type_returns_empty(self, dispatch):
         from speech_to_speech.pipeline.events import PipelineEvent
 
-        events = service.dispatch_pipeline_event(conn_id, PipelineEvent(type="something_else"))
+        events = dispatch(PipelineEvent(type="something_else"))
         assert events == []
 
 
@@ -4387,17 +5147,19 @@ class TestMakeError:
 
 
 class TestIdAndStateManagement:
-    def test_last_item_id_tracks_all_items(self, service, conn_id):
+    def test_last_item_id_tracks_all_items(self, dispatch, service, conn_id):
         st = service._state(conn_id)
         assert st.last_item_id is None
 
-        # 1) speech_started sets last_item_id via dispatch_pipeline_event
-        events = service.dispatch_pipeline_event(conn_id, SpeechStartedEvent())
+        # 1) Only committed input updates the published conversation predecessor
+        events = dispatch(SpeechStartedEvent())
         input_id = events[0].item_id
+        assert st.last_item_id is None
+        dispatch(SpeechStoppedEvent())
         assert st.last_item_id == input_id
 
         # 2) assistant_text sets last_item_id via dispatch_pipeline_event
-        events = service.dispatch_pipeline_event(conn_id, AssistantOutputEvent(text="hi"))
+        events = dispatch(AssistantOutputEvent(text="hi"))
         output_id = st.current_item_id
         assert st.last_item_id == output_id
 
@@ -4438,50 +5200,20 @@ class TestIdAndStateManagement:
 # ===================================================================
 
 
-class TestInterruptResponseEnabled:
-    def test_default_true_when_no_turn_detection(self, runtime_config):
-        runtime_config.session.audio.input.turn_detection = None
-        assert runtime_config.interrupt_response_enabled is True
-
-    def test_true_when_server_vad_interrupt_true(self, runtime_config):
-        from openai.types.realtime.realtime_audio_input_turn_detection import ServerVad
-
-        runtime_config.session.audio.input.turn_detection = ServerVad(
-            type="server_vad",
-            interrupt_response=True,
-        )
-        assert runtime_config.interrupt_response_enabled is True
-
-    def test_false_when_server_vad_interrupt_false(self, runtime_config):
-        from openai.types.realtime.realtime_audio_input_turn_detection import ServerVad
-
-        runtime_config.session.audio.input.turn_detection = ServerVad(
-            type="server_vad",
-            interrupt_response=False,
-        )
-        assert runtime_config.interrupt_response_enabled is False
-
-    def test_default_true_when_server_vad_interrupt_none(self, runtime_config):
-        from openai.types.realtime.realtime_audio_input_turn_detection import ServerVad
-
-        runtime_config.session.audio.input.turn_detection = ServerVad(
-            type="server_vad",
-            interrupt_response=None,
-        )
-        assert runtime_config.interrupt_response_enabled is True
-
-    def test_reads_dict_turn_detection(self, runtime_config):
-        runtime_config.session.audio.input.turn_detection = {
-            "type": "server_vad",
-            "interrupt_response": False,
-        }
-        assert runtime_config.interrupt_response_enabled is False
-
-    def test_dict_defaults_to_true(self, runtime_config):
-        runtime_config.session.audio.input.turn_detection = {
-            "type": "server_vad",
-        }
-        assert runtime_config.interrupt_response_enabled is True
+@pytest.mark.parametrize(
+    "turn_detection, expected",
+    [
+        pytest.param(None, True, id="no-turn-detection"),
+        pytest.param(ServerVad(type="server_vad", interrupt_response=True), True, id="enabled"),
+        pytest.param(ServerVad(type="server_vad", interrupt_response=False), False, id="disabled"),
+        pytest.param(ServerVad(type="server_vad", interrupt_response=None), True, id="null"),
+        pytest.param({"type": "server_vad", "interrupt_response": False}, False, id="dict-disabled"),
+        pytest.param({"type": "server_vad"}, True, id="dict-default"),
+    ],
+)
+def test_interrupt_response_enabled(runtime_config, turn_detection, expected):
+    runtime_config.session.audio.input.turn_detection = turn_detection
+    assert runtime_config.interrupt_response_enabled is expected
 
 
 # ===================================================================
@@ -4492,43 +5224,23 @@ class TestInterruptResponseEnabled:
 class TestUsageMetricsTracking:
     # -- token accumulation --
 
-    def test_token_usage_accumulates_in_conn_state(self, service, conn_id):
+    def test_token_usage_accumulates_multiple(self, dispatch, service, conn_id):
         service.response._ensure_response(conn_id)
-        service.dispatch_pipeline_event(
-            conn_id,
-            TokenUsageEvent(input_tokens=10, output_tokens=20),
-        )
-        usage = service._state(conn_id).response_usage
-        assert usage.input_tokens == 10
-        assert usage.output_tokens == 20
-
-    def test_token_usage_accumulates_multiple(self, service, conn_id):
-        service.response._ensure_response(conn_id)
-        service.dispatch_pipeline_event(
-            conn_id,
-            TokenUsageEvent(input_tokens=5, output_tokens=10),
-        )
-        service.dispatch_pipeline_event(
-            conn_id,
-            TokenUsageEvent(input_tokens=3, output_tokens=7),
-        )
+        dispatch(TokenUsageEvent(input_tokens=5, output_tokens=10))
+        first = service._state(conn_id).response_usage
+        assert (first.input_tokens, first.output_tokens) == (5, 10)
+        dispatch(TokenUsageEvent(input_tokens=3, output_tokens=7))
         usage = service._state(conn_id).response_usage
         assert usage.input_tokens == 8
         assert usage.output_tokens == 17
 
-    def test_token_usage_emits_no_events(self, service, conn_id):
-        events = service.dispatch_pipeline_event(
-            conn_id,
-            TokenUsageEvent(input_tokens=10, output_tokens=20),
-        )
+    def test_token_usage_emits_no_events(self, dispatch):
+        events = dispatch(TokenUsageEvent(input_tokens=10, output_tokens=20))
         assert events == []
 
-    def test_keyed_usage_waits_for_implicit_response_and_created_stays_zero(self, service, conn_id):
+    def test_keyed_usage_waits_for_implicit_response_and_created_stays_zero(self, dispatch, service, conn_id):
         response_key = "response_1"
-        service.dispatch_pipeline_event(
-            conn_id,
-            TokenUsageEvent(response_key=response_key, input_tokens=11, output_tokens=7),
-        )
+        dispatch(TokenUsageEvent(response_key=response_key, input_tokens=11, output_tokens=7))
         assert service._state(conn_id).response_usage.input_tokens == 0
 
         created = service.response.on_assistant_response_done(
@@ -4544,13 +5256,10 @@ class TestUsageMetricsTracking:
         assert done.response.usage.input_tokens == 11
         assert done.response.usage.output_tokens == 7
 
-    def test_usage_for_closed_response_does_not_leak_into_next_response(self, service, conn_id):
+    def test_usage_for_closed_response_does_not_leak_into_next_response(self, dispatch, service, conn_id):
         service.response._ensure_response(conn_id, "cancelled_response")
         service.finish_response(conn_id, status="cancelled", response_key="cancelled_response")
-        service.dispatch_pipeline_event(
-            conn_id,
-            TokenUsageEvent(response_key="cancelled_response", input_tokens=11, output_tokens=7),
-        )
+        dispatch(TokenUsageEvent(response_key="cancelled_response", input_tokens=11, output_tokens=7))
 
         service.response._ensure_response(conn_id, "next_response")
         done = service.finish_response(conn_id, response_key="next_response")[0]
@@ -4561,16 +5270,12 @@ class TestUsageMetricsTracking:
         assert service.total_usage.input_tokens == 11
         assert service.total_usage.output_tokens == 7
 
-    def test_pending_response_cancellation_preserves_reported_usage_globally(self, service, conn_id):
+    def test_pending_response_cancellation_preserves_reported_usage_globally(self, dispatch, service, conn_id):
         response_key = "pending_response"
         state = service._state(conn_id)
         state.mark_response_pending(response_key)
-        service.dispatch_pipeline_event(
-            conn_id,
-            TokenUsageEvent(response_key=response_key, input_tokens=13, output_tokens=5),
-        )
-        service.dispatch_pipeline_event(
-            conn_id,
+        dispatch(TokenUsageEvent(response_key=response_key, input_tokens=13, output_tokens=5))
+        dispatch(
             AssistantToolCallReadyEvent(
                 response_key=response_key,
                 output_sequence=1,
@@ -4589,18 +5294,17 @@ class TestUsageMetricsTracking:
         assert service.total_usage.input_tokens == 13
         assert service.total_usage.output_tokens == 5
 
-    def test_response_done_reflects_token_usage(self, service, conn_id):
+    def test_response_done_reflects_token_usage(self, dispatch, service, conn_id):
         service.response._ensure_response(conn_id)
-        service.dispatch_pipeline_event(
-            conn_id,
-            TokenUsageEvent(input_tokens=100, output_tokens=50),
-        )
+        dispatch(TokenUsageEvent(input_tokens=100, output_tokens=50))
         events = service.finish_response(conn_id)
         done_evt = events[-1]
         assert isinstance(done_evt, ResponseDoneEvent)
         assert done_evt.response.usage.input_tokens == 100
         assert done_evt.response.usage.output_tokens == 50
         assert done_evt.response.usage.total_tokens == 150
+        assert done_evt.response.usage.input_token_details.text_tokens == 100
+        assert done_evt.response.usage.output_token_details.text_tokens == 50
 
     def test_response_created_has_zero_tokens(self, service, conn_id):
         """ResponseCreatedEvent is emitted before any tokens are produced."""
@@ -4610,13 +5314,12 @@ class TestUsageMetricsTracking:
         assert created_evt.response.usage.input_tokens == 0
         assert created_evt.response.usage.output_tokens == 0
         assert created_evt.response.usage.total_tokens == 0
+        assert created_evt.response.usage.input_token_details.text_tokens == 0
+        assert created_evt.response.usage.output_token_details.text_tokens == 0
 
-    def test_end_response_rolls_into_global(self, service, conn_id):
+    def test_end_response_rolls_into_global(self, dispatch, service, conn_id):
         service.response._ensure_response(conn_id)
-        service.dispatch_pipeline_event(
-            conn_id,
-            TokenUsageEvent(input_tokens=10, output_tokens=20),
-        )
+        dispatch(TokenUsageEvent(input_tokens=10, output_tokens=20))
         service.response._end_response(conn_id)
         assert service.total_usage.input_tokens == 10
         assert service.total_usage.output_tokens == 20
@@ -4624,19 +5327,13 @@ class TestUsageMetricsTracking:
         assert usage.input_tokens == 0
         assert usage.output_tokens == 0
 
-    def test_multiple_responses_accumulate_global(self, service, conn_id):
+    def test_multiple_responses_accumulate_global(self, dispatch, service, conn_id):
         service.response._ensure_response(conn_id)
-        service.dispatch_pipeline_event(
-            conn_id,
-            TokenUsageEvent(input_tokens=10, output_tokens=20),
-        )
+        dispatch(TokenUsageEvent(input_tokens=10, output_tokens=20))
         service.response._end_response(conn_id)
 
         service.response._ensure_response(conn_id)
-        service.dispatch_pipeline_event(
-            conn_id,
-            TokenUsageEvent(input_tokens=5, output_tokens=15),
-        )
+        dispatch(TokenUsageEvent(input_tokens=5, output_tokens=15))
         service.response._end_response(conn_id)
 
         assert service.total_usage.input_tokens == 15
@@ -4659,13 +5356,10 @@ class TestUsageMetricsTracking:
         assert service.total_usage.input_tokens == 0
         assert service.total_usage.output_tokens == 0
 
-    def test_finish_response_resets_per_response_tokens(self, service, conn_id):
+    def test_finish_response_resets_per_response_tokens(self, dispatch, service, conn_id):
         """After finish_response, per-response counters are zero."""
         service.response._ensure_response(conn_id)
-        service.dispatch_pipeline_event(
-            conn_id,
-            TokenUsageEvent(input_tokens=50, output_tokens=25),
-        )
+        dispatch(TokenUsageEvent(input_tokens=50, output_tokens=25))
         service.finish_response(conn_id)
         usage = service._state(conn_id).response_usage
         assert usage.input_tokens == 0
@@ -4675,27 +5369,22 @@ class TestUsageMetricsTracking:
 
     # -- audio duration accumulation --
 
-    def test_transcription_completed_accumulates_duration(self, service, conn_id):
-        service.dispatch_pipeline_event(conn_id, SpeechStartedEvent())
-        service.dispatch_pipeline_event(conn_id, SpeechStoppedEvent(duration_s=2.5))
-        service.dispatch_pipeline_event(conn_id, TranscriptionCompletedEvent(transcript="hi"))
-        assert service._state(conn_id).response_usage.audio_duration_s == 2.5
+    def test_multiple_transcriptions_accumulate_duration(self, dispatch, service, conn_id):
+        dispatch(SpeechStartedEvent())
+        dispatch(SpeechStoppedEvent(duration_s=1.0))
+        dispatch(TranscriptionCompletedEvent(transcript="a"))
+        assert service._state(conn_id).response_usage.audio_duration_s == 1.0
 
-    def test_multiple_transcriptions_accumulate_duration(self, service, conn_id):
-        service.dispatch_pipeline_event(conn_id, SpeechStartedEvent())
-        service.dispatch_pipeline_event(conn_id, SpeechStoppedEvent(duration_s=1.0))
-        service.dispatch_pipeline_event(conn_id, TranscriptionCompletedEvent(transcript="a"))
-
-        service.dispatch_pipeline_event(conn_id, SpeechStartedEvent())
-        service.dispatch_pipeline_event(conn_id, SpeechStoppedEvent(duration_s=2.0))
-        service.dispatch_pipeline_event(conn_id, TranscriptionCompletedEvent(transcript="b"))
+        dispatch(SpeechStartedEvent())
+        dispatch(SpeechStoppedEvent(duration_s=2.0))
+        dispatch(TranscriptionCompletedEvent(transcript="b"))
 
         assert service._state(conn_id).response_usage.audio_duration_s == 3.0
 
-    def test_end_response_rolls_duration_into_global(self, service, conn_id):
-        service.dispatch_pipeline_event(conn_id, SpeechStartedEvent())
-        service.dispatch_pipeline_event(conn_id, SpeechStoppedEvent(duration_s=4.0))
-        service.dispatch_pipeline_event(conn_id, TranscriptionCompletedEvent(transcript="x"))
+    def test_end_response_rolls_duration_into_global(self, dispatch, service, conn_id):
+        dispatch(SpeechStartedEvent())
+        dispatch(SpeechStoppedEvent(duration_s=4.0))
+        dispatch(TranscriptionCompletedEvent(transcript="x"))
         service.response._ensure_response(conn_id)
         service.response._end_response(conn_id)
         assert service.total_usage.audio_duration_s == 4.0
@@ -4735,9 +5424,8 @@ class TestUsageMetricsTracking:
 
     # -- tool_calls --
 
-    def test_tool_calls_increments(self, service, conn_id):
-        service.dispatch_pipeline_event(
-            conn_id,
+    def test_tool_calls_increments(self, dispatch, service, conn_id):
+        dispatch(
             AssistantOutputEvent(
                 text="",
                 tools=[
@@ -4748,10 +5436,9 @@ class TestUsageMetricsTracking:
         )
         assert service._state(conn_id).response_usage.tool_calls == 2
 
-    def test_tool_calls_rolls_into_global(self, service, conn_id):
+    def test_tool_calls_rolls_into_global(self, dispatch, service, conn_id):
         service.response._ensure_response(conn_id)
-        service.dispatch_pipeline_event(
-            conn_id,
+        dispatch(
             AssistantOutputEvent(
                 text="",
                 tools=[{"type": "function_call", "call_id": "c1", "name": "f1", "arguments": "{}"}],
@@ -4774,14 +5461,14 @@ class TestUsageMetricsTracking:
 
     # -- turns --
 
-    def test_turns_increments(self, service, conn_id):
-        service.dispatch_pipeline_event(conn_id, SpeechStartedEvent())
-        service.dispatch_pipeline_event(conn_id, SpeechStartedEvent())
-        service.dispatch_pipeline_event(conn_id, SpeechStartedEvent())
+    def test_turns_increments(self, dispatch, service, conn_id):
+        dispatch(SpeechStartedEvent())
+        dispatch(SpeechStartedEvent())
+        dispatch(SpeechStartedEvent())
         assert service._state(conn_id).response_usage.turns == 3
 
-    def test_turns_rolls_into_global(self, service, conn_id):
-        service.dispatch_pipeline_event(conn_id, SpeechStartedEvent())
+    def test_turns_rolls_into_global(self, dispatch, service, conn_id):
+        dispatch(SpeechStartedEvent())
         service.response._ensure_response(conn_id)
         service.response._end_response(conn_id)
         assert service.total_usage.turns == 1
@@ -4804,19 +5491,15 @@ class TestUsageMetricsTracking:
 
     # -- get_usage --
 
-    def test_get_usage(self, service, conn_id):
+    def test_get_usage(self, dispatch, service, conn_id):
         # Speech cycle before response so speech_started doesn't cancel anything
-        service.dispatch_pipeline_event(conn_id, SpeechStartedEvent())
-        service.dispatch_pipeline_event(conn_id, SpeechStoppedEvent(duration_s=3.0))
-        service.dispatch_pipeline_event(conn_id, TranscriptionCompletedEvent(transcript="z"))
+        dispatch(SpeechStartedEvent())
+        dispatch(SpeechStoppedEvent(duration_s=3.0))
+        dispatch(TranscriptionCompletedEvent(transcript="z"))
 
         service.response._ensure_response(conn_id)
-        service.dispatch_pipeline_event(
-            conn_id,
-            TokenUsageEvent(input_tokens=10, output_tokens=20),
-        )
-        service.dispatch_pipeline_event(
-            conn_id,
+        dispatch(TokenUsageEvent(input_tokens=10, output_tokens=20))
+        dispatch(
             AssistantOutputEvent(
                 text="hi",
                 tools=[{"type": "function_call", "call_id": "c1", "name": "f1", "arguments": "{}"}],
@@ -4838,222 +5521,15 @@ class TestUsageMetricsTracking:
         assert usage["errors_by_type"] == {"some_error": 1}
 
 
-# ===================================================================
-# Chat image lifecycle
-# ===================================================================
+class TestTurnLifecycleOwnership:
+    def test_delayed_speech_event_does_not_revive_reset_tracker(self):
+        tracker = SpeculativeTurnTracker()
+        service = RealtimeService(speculative_turns=tracker)
+        conn_id = service.register()
+        turn_id, revision = tracker.start_turn()
+        tracker.reset()
 
+        service.dispatch_pipeline_event(conn_id, SpeechStartedEvent(turn_id=turn_id, turn_revision=revision))
 
-class TestChatImageLifecycle:
-    """Tests for Chat.strip_images()."""
-
-    def _make_chat(self):
-        from speech_to_speech.LLM.chat import Chat
-
-        return Chat(size=10)
-
-    def _user_msg(self, *parts):
-        from openai.types.realtime.realtime_conversation_item_user_message import (
-            Content as UserContent,
-        )
-        from openai.types.realtime.realtime_conversation_item_user_message import (
-            RealtimeConversationItemUserMessage,
-        )
-
-        content = []
-        for p in parts:
-            if p[0] == "text":
-                content.append(UserContent(type="input_text", text=p[1]))
-            elif p[0] == "image":
-                content.append(UserContent(type="input_image", image_url=p[1]))
-        return RealtimeConversationItemUserMessage(type="message", role="user", content=content)
-
-    def test_strip_images_removes_image_parts(self):
-        from speech_to_speech.LLM.chat import make_assistant_message
-
-        chat = self._make_chat()
-        chat.add_item(self._user_msg(("text", "What is this?"), ("image", "data:image/png;base64,abc")))
-        chat.add_item(make_assistant_message("It's a cat."))
-        chat.strip_images()
-        user_msg = chat.buffer[0]
-        assert len(user_msg.content) == 1
-        assert user_msg.content[0].type == "input_text"
-        assert user_msg.content[0].text == "What is this?"
-
-    def test_strip_images_noop_on_text_only(self):
-        from speech_to_speech.LLM.chat import make_assistant_message, make_user_message
-
-        chat = self._make_chat()
-        chat.add_item(make_user_message("hello"))
-        chat.add_item(make_assistant_message("hi"))
-        chat.strip_images()
-        assert chat.buffer[0].content[0].text == "hello"
-        assert chat.buffer[1].content[0].text == "hi"
-
-    def test_strip_then_new_image_cycle(self):
-        from speech_to_speech.LLM.chat import make_assistant_message
-
-        chat = self._make_chat()
-        chat.add_item(self._user_msg(("text", "look"), ("image", "old_url")))
-        chat.add_item(make_assistant_message("I see it."))
-        chat.strip_images()
-        assert len(chat.buffer[0].content) == 1
-        assert chat.buffer[0].content[0].type == "input_text"
-
-        chat.add_item(self._user_msg(("text", "now this"), ("image", "new_url")))
-        last_user = chat.buffer[-1]
-        assert any(p.image_url == "new_url" for p in last_user.content)
-
-
-# ===================================================================
-# Chat tool call tracking
-# ===================================================================
-
-
-class TestChatToolCallTracking:
-    """Tests for Chat._pending_tool_calls and append_tool_output."""
-
-    def _make_chat(self, size=10):
-        from speech_to_speech.LLM.chat import Chat
-
-        return Chat(size=size)
-
-    def _fc(self, call_id="call_1", name="f1"):
-        from openai.types.realtime.realtime_conversation_item_function_call import (
-            RealtimeConversationItemFunctionCall,
-        )
-
-        if not call_id.startswith("call_"):
-            call_id = f"call_{call_id}"
-        return RealtimeConversationItemFunctionCall(type="function_call", call_id=call_id, name=name, arguments="{}")
-
-    def _fco(self, call_id="call_1"):
-        from openai.types.realtime.realtime_conversation_item_function_call_output import (
-            RealtimeConversationItemFunctionCallOutput,
-        )
-
-        if not call_id.startswith("call_"):
-            call_id = f"call_{call_id}"
-        return RealtimeConversationItemFunctionCallOutput(
-            type="function_call_output", call_id=call_id, output='{"ok": true}'
-        )
-
-    def _user(self, text):
-        from speech_to_speech.LLM.chat import make_user_message
-
-        return make_user_message(text)
-
-    def _assistant(self, text):
-        from speech_to_speech.LLM.chat import make_assistant_message
-
-        return make_assistant_message(text)
-
-    def test_add_item_registers_pending_tool_call(self):
-        chat = self._make_chat()
-        fc = self._fc()
-        chat.add_item(fc)
-        assert "call_1" in chat._pending_tool_calls
-        assert chat._pending_tool_calls["call_1"] is fc
-
-    def test_append_tool_output_clears_pending(self):
-        chat = self._make_chat()
-        chat.add_item(self._fc())
-        assert "call_1" in chat._pending_tool_calls
-        chat.append_tool_output("call_1", self._fco())
-        assert "call_1" not in chat._pending_tool_calls
-        assert chat.buffer[-1].type == "function_call_output"
-
-    def test_append_tool_output_reinjects_evicted_call(self):
-        chat = self._make_chat(size=1)
-        chat.add_item(self._user("hi"))
-        chat.add_item(self._fc("call_x"))
-        chat.add_item(self._assistant("ok"))
-        chat.add_item(self._user("more"))
-        chat.trim_if_needed()
-        assert not any(getattr(e, "call_id", None) == "call_x" for e in chat.buffer)
-        assert "call_x" in chat._pending_tool_calls
-
-        chat.append_tool_output("call_x", self._fco("call_x"))
-        assert chat._has_call_id_in_buffer("call_x")
-        types = [e.type for e in chat.buffer]
-        assert "function_call" in types
-        assert "function_call_output" in types
-        fc_idx = next(i for i, e in enumerate(chat.buffer) if e.type == "function_call")
-        fco_idx = next(i for i, e in enumerate(chat.buffer) if e.type == "function_call_output")
-        assert fc_idx < fco_idx
-
-    def test_append_tool_output_rejects_unknown_call_id(self):
-        from speech_to_speech.LLM.chat import ChatItemError
-
-        chat = self._make_chat()
-        with pytest.raises(ChatItemError, match="call_nope"):
-            chat.append_tool_output("call_nope", self._fco("call_nope"))
-        assert not any(getattr(e, "type", None) == "function_call_output" for e in chat.buffer)
-
-    def test_copy_preserves_pending_tool_calls(self):
-        chat = self._make_chat()
-        chat.add_item(self._fc("call_a"))
-        clone = chat.copy()
-        assert "call_a" in clone._pending_tool_calls
-        clone._pending_tool_calls.pop("call_a")
-        assert "call_a" in chat._pending_tool_calls
-
-    def test_reset_clears_pending_tool_calls(self):
-        chat = self._make_chat()
-        chat.add_item(self._fc())
-        assert chat._pending_tool_calls
-        chat.reset()
-        assert chat._pending_tool_calls == {}
-        assert chat.buffer == []
-
-    # -- turn-based eviction --
-
-    def test_eviction_removes_complete_turn(self):
-        chat = self._make_chat(size=1)
-        chat.add_item(self._user("turn 1"))
-        chat.add_item(self._assistant("thinking"))
-        chat.add_item(self._fc("c1"))
-        chat.add_item(self._fco("c1"))
-        chat.add_item(self._assistant("done"))
-        assert len(chat.buffer) == 5
-
-        chat.add_item(self._user("turn 2"))
-        chat.trim_if_needed()
-        from openai.types.realtime.realtime_conversation_item_user_message import (
-            RealtimeConversationItemUserMessage,
-        )
-
-        user_msgs = [e for e in chat.buffer if isinstance(e, RealtimeConversationItemUserMessage)]
-        assert len(user_msgs) == 1
-        assert user_msgs[0].content[0].text == "turn 2"
-        assert not any(getattr(e, "call_id", None) == "call_c1" and e.type == "function_call" for e in chat.buffer)
-
-    def test_eviction_preserves_size_user_turns(self):
-        from openai.types.realtime.realtime_conversation_item_user_message import (
-            RealtimeConversationItemUserMessage,
-        )
-
-        chat = self._make_chat(size=2)
-        chat.add_item(self._user("t1"))
-        chat.add_item(self._assistant("r1"))
-        chat.add_item(self._user("t2"))
-        chat.add_item(self._assistant("let me check"))
-        chat.add_item(self._fc("c2"))
-        chat.add_item(self._fco("c2"))
-        chat.add_item(self._assistant("here"))
-        assert chat._user_turn_count == 2
-
-        chat.add_item(self._user("t3"))
-        chat.trim_if_needed()
-        assert chat._user_turn_count == 2
-        user_texts = [e.content[0].text for e in chat.buffer if isinstance(e, RealtimeConversationItemUserMessage)]
-        assert user_texts == ["t2", "t3"]
-
-    def test_pending_tool_calls_cleaned_after_reinjection(self):
-        chat = self._make_chat(size=1)
-        chat.add_item(self._user("hi"))
-        chat.add_item(self._fc("call_z"))
-        chat.add_item(self._user("bye"))
-        assert "call_z" in chat._pending_tool_calls
-
-        chat.append_tool_output("call_z", self._fco("call_z"))
-        assert chat._has_call_id_in_buffer("call_z")
+        assert tracker.current_turn() == (None, None)
+        assert tracker.phase is None

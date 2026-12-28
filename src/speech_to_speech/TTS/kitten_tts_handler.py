@@ -1,0 +1,156 @@
+"""CPU synthesis with Kitten's English ONNX models."""
+
+from __future__ import annotations
+
+import logging
+from threading import Event
+from time import perf_counter
+from typing import Iterator
+
+import numpy as np
+from scipy.signal import resample_poly
+
+from speech_to_speech.pipeline.cancel_scope import CancelScope
+from speech_to_speech.pipeline.handler_types import TTSOut
+from speech_to_speech.pipeline.messages import TTSInput
+from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
+from speech_to_speech.pipeline.transcript_logging import transcript_for_log
+from speech_to_speech.TTS.base_tts_handler import BaseTTSHandler
+
+logger = logging.getLogger(__name__)
+
+# Legacy Kitten ONNX checkpoints have 512 positions, including boundary tokens.
+KITTEN_MAX_TOKENS = 512
+
+
+class KittenTTSHandler(BaseTTSHandler):
+    def setup(
+        self,
+        should_listen: Event,
+        model_name: str = "KittenML/kitten-tts-mini-0.8",
+        device: str = "cpu",
+        voice: str = "Bruno",
+        blocksize: int = 512,
+        cancel_scope: CancelScope | None = None,
+        speculative_turns: SpeculativeTurnTracker | None = None,
+        **_kwargs: object,
+    ) -> None:
+        if device != "cpu":
+            raise ValueError("KittenTTS supports only device='cpu'")
+        if blocksize <= 0:
+            raise ValueError(f"blocksize must be positive, got {blocksize}")
+
+        self.should_listen = should_listen
+        self.voice = voice
+        self.blocksize = blocksize
+        self.cancel_scope = cancel_scope
+        self.speculative_turns = speculative_turns
+
+        try:
+            from kittenml.kittentts_legacy import download_from_huggingface
+            from kittenml.preprocess import chunk_text
+        except ImportError as exc:
+            raise ImportError("Install KittenTTS with: pip install 'speech-to-speech[kitten]'") from exc
+
+        # Keep checkpoint loading, preprocessing, and style selection upstream.
+        self._chunk_text = chunk_text
+        logger.info("Loading KittenTTS model: %s on cpu", model_name)
+        self.model = download_from_huggingface(model_name, backend="cpu")
+        if not self._voice_available(voice):
+            raise ValueError(f"Unsupported KittenTTS voice {voice!r}")
+        self.warmup()
+
+    def _voice_available(self, voice: str) -> bool:
+        internal_voice = self.model.voice_aliases.get(voice, voice)
+        return internal_voice in self.model.available_voices
+
+    def _resolve_voice(self, tts_input: TTSInput) -> str:
+        voice: str | None = None
+        response = tts_input.response
+        if response is not None and response.audio is not None and response.audio.output is not None:
+            response_voice = response.audio.output.voice
+            voice = str(response_voice) if response_voice else None
+        if not voice and tts_input.runtime_config is not None:
+            audio = tts_input.runtime_config.session.audio
+            output = audio.output if audio is not None else None
+            session_voice = output.voice if output is not None else None
+            voice = str(session_voice) if session_voice else None
+        if not voice:
+            return self.voice
+        if self._voice_available(voice):
+            return voice
+        logger.warning("Unsupported KittenTTS voice override: %s; using configured voice", transcript_for_log(voice))
+        return self.voice
+
+    def warmup(self) -> None:
+        logger.info("Warming up KittenTTSHandler")
+        for _ in self._generate_chunks(text="Hello", voice=self.voice):
+            pass
+        logger.info("KittenTTSHandler warmed up")
+
+    def _generate_chunks(self, text: str, voice: str) -> Iterator[np.ndarray]:
+        """Synthesize one checkpoint-sized text chunk at a time, in order."""
+        pending = list(reversed(self._chunk_text(self.model.preprocessor(text))))
+        while pending:
+            chunk = pending.pop()
+            # Character bounds alone do not bound phonemes: acronyms can expand.
+            # Use the pinned runtime's input preparation to count the exact tokens,
+            # then leave inference and length-dependent styles to its public API.
+            inputs = self.model._prepare_inputs(chunk, voice)
+            if inputs["input_ids"].shape[-1] > KITTEN_MAX_TOKENS:
+                midpoint = len(chunk) // 2
+                if midpoint == 0:
+                    raise ValueError("KittenTTS text cannot fit the checkpoint's token limit")
+                split_at = chunk.rfind(" ", 0, midpoint + 1)
+                if split_at <= 0:
+                    split_at = midpoint
+                parts = self._chunk_text(chunk[:split_at]) + self._chunk_text(chunk[split_at:])
+                if any(len(part) >= len(chunk) for part in parts):
+                    raise ValueError("KittenTTS text cannot fit the checkpoint's token limit")
+                pending.extend(reversed(parts))
+                continue
+            yield self.model.generate_single_chunk(text=chunk, voice=voice)
+
+    def _synthesize_input(self, tts_input: TTSInput) -> Iterator[TTSOut]:
+        text = tts_input.text
+        if not text.strip():
+            return
+        cancel_gen = self.cancel_scope.generation if self.cancel_scope else None
+        voice = self._resolve_voice(tts_input)
+        logger.debug("KittenTTS synthesizing: %s", transcript_for_log(text))
+
+        # Synthesis start: after speculative gate / voice resolve, before provider work.
+        timer = self._latency_timer(tts_input, cancel_gen)
+
+        # One input can hold several sentences, each a blocking model call. Deliver
+        # each chunk before synthesizing the next so the first one is not held back
+        # and an interruption skips the remaining calls.
+        # Let BaseHandler report failures through its privacy-safe exception logger.
+        carry = np.zeros(0, dtype=np.int16)
+        for waveform in self._generate_chunks(text=text, voice=voice):
+            generated_at_s = perf_counter()
+            if self._is_stale(cancel_gen):
+                return
+            audio = np.asarray(waveform, dtype=np.float32).reshape(-1)
+            if audio.size == 0:
+                continue
+            # First-write-wins: only the first non-empty model waveform is recorded.
+            timer.first_provider_audio(generated_at_s)
+
+            audio = resample_poly(audio, up=2, down=3)
+            # Carry the partial block into the next chunk, so padding is added
+            # only at the end of the input and never between chunks.
+            audio_int16 = np.concatenate([carry, np.clip(audio * 32768, -32768, 32767).astype(np.int16)])
+            n = (len(audio_int16) // self.blocksize) * self.blocksize
+            for i in range(0, n, self.blocksize):
+                if self._is_stale(cancel_gen):
+                    return
+                yield audio_int16[i : i + self.blocksize]
+            carry = audio_int16[n:]
+            # Advancing the generator starts the next blocking model call.
+            if self._is_stale(cancel_gen):
+                return
+        if len(carry):
+            if self._is_stale(cancel_gen):
+                return
+            yield np.pad(carry, (0, self.blocksize - len(carry)))

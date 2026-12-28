@@ -19,11 +19,19 @@ from openai.types.responses import ResponseFunctionToolCall
 from pydantic import BaseModel
 
 from speech_to_speech.LLM.tool_call.function_tool import FunctionTool
+from speech_to_speech.LLM.tool_call.signature_from_schema import (
+    parameter_names_from_schema,
+    signature_from_schema,
+)
+from speech_to_speech.pipeline.transcript_logging import transcript_for_log
 from speech_to_speech.utils.utils import _generate_id
 
 logger = logging.getLogger(__name__)
 
 _POSITIONAL_RE = re.compile(r"^__arg_\d+__$")
+# JSON spellings of Python's constants. Models used to JSON tool calls often
+# write them inside a Python-style call.
+_JSON_CONSTANTS = {"true": True, "false": False, "null": None}
 _LENIENT_CALL_RE = re.compile(
     r"\b[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\s*"
     r"\((?:[^()\"']+|\"(?:\\.|[^\"])*\"|'(?:\\.|[^'])*')*\)"
@@ -40,6 +48,10 @@ def _split_top_level_calls(source: str) -> List[str]:
     nested parens, strings with ')' chars, etc. are handled correctly.
     """
     tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
+    # Offset of each line in *source*, to slice calls out by token position.
+    line_offsets = [0]
+    for line in io.StringIO(source).readlines():
+        line_offsets.append(line_offsets[-1] + len(line))
     calls: List[str] = []
     i = 0
 
@@ -79,7 +91,8 @@ def _split_top_level_calls(source: str) -> List[str]:
             i += 1
             continue
 
-        calls.append(tokenize.untokenize(tokens[start : end + 1]).strip())
+        (start_row, start_col), (end_row, end_col) = tokens[start].start, tokens[end].end
+        calls.append(source[line_offsets[start_row - 1] + start_col : line_offsets[end_row - 1] + end_col])
         i = end + 1
 
     return calls
@@ -130,7 +143,7 @@ def _literal_from_ast(node: ast.AST) -> Any:
         return node.value
 
     if isinstance(node, ast.Name):
-        return node.id
+        return _JSON_CONSTANTS.get(node.id, node.id)
 
     if isinstance(node, ast.List):
         return [_literal_from_ast(elt) for elt in node.elts]
@@ -187,21 +200,25 @@ class FunctionToolCall(BaseModel):
     parameters: Dict[str, Any]
     original_string: str
     description: str = ""
+    # True for ``<tool_call>{json}</tool_call>`` calls, keyed by the raw schema names.
+    json_call: bool = False
 
     def to_realtime_function_tool_call(
         self,
         function_tools: list[FunctionTool] | None = None,
     ) -> ResponseFunctionToolCall:
-        positional = {k for k in self.parameters if _POSITIONAL_RE.match(k)}
-        if positional:
-            logger.warning(
-                "Dropping positional arguments for '%s': %s",
-                self.function_name,
-                positional,
-            )
+        positional_keys = [k for k in self.parameters if _POSITIONAL_RE.match(k)]
         arguments = {k: v for k, v in self.parameters.items() if not _POSITIONAL_RE.match(k)}
 
-        if function_tools is not None:
+        if function_tools is None:
+            # Without the tool schema there is no parameter order to bind against.
+            if positional_keys:
+                logger.warning(
+                    "Dropping positional arguments for '%s': %s",
+                    self.function_name,
+                    set(positional_keys),
+                )
+        else:
             tool = next(
                 (t for t in function_tools if t.name == self.function_name),
                 None,
@@ -213,6 +230,31 @@ class FunctionToolCall(BaseModel):
             schema = tool.parameters if isinstance(tool.parameters, dict) else {}
             properties = schema.get("properties", {})
             required = set(schema.get("required", []))
+
+            # The tool prompt shows a Python signature built by signature_from_schema,
+            # so a positional call binds against that same parameter order.
+            if positional_keys:
+                parameter_names = list(signature_from_schema(schema).parameters)
+                if len(positional_keys) > len(parameter_names):
+                    raise ValueError(
+                        f"Too many positional arguments for '{self.function_name}': "
+                        f"got {len(positional_keys)}, expected at most {len(parameter_names)}"
+                    )
+                bound = {}
+                for key, name in zip(positional_keys, parameter_names):
+                    if name in arguments:
+                        raise ValueError(
+                            f"Parameter '{name}' of '{self.function_name}' got both a positional and a named value"
+                        )
+                    bound[name] = self.parameters[key]
+                arguments = {**bound, **arguments}
+
+            # The prompt shows aliases for property names that are not Python
+            # identifiers; map a Python-style call's names back to the schema keys.
+            # JSON tool calls already use the schema keys.
+            if not self.json_call:
+                original_names = {alias: name for name, alias in parameter_names_from_schema(schema).items()}
+                arguments = {original_names.get(key, key): value for key, value in arguments.items()}
 
             undeclared = {k for k in arguments if k not in properties}
             if undeclared:
@@ -238,6 +280,69 @@ class FunctionToolCall(BaseModel):
 
 
 # ── Public API ───────────────────────────────────────────────────────
+
+# Many open models (Qwen, Hermes-style fine-tunes, ...) have a native tool-call
+# syntax, ``<tool_call>{"name": ..., "arguments": {...}}</tool_call>``. They
+# tend to fall back to it once earlier tool calls appear in the chat history,
+# because chat templates render past calls that way. Recognising it keeps those
+# calls from being spoken aloud as text.
+JSON_TOOL_CALL_ENTER = "<tool_call>"
+JSON_TOOL_CALL_END = "</tool_call>"
+
+
+def find_json_tool_call_end(block: str) -> int | None:
+    """Return the closing tag's end offset, ignoring tags inside JSON strings."""
+    in_string = False
+    escaped = False
+    for index, char in enumerate(block):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif block.startswith(JSON_TOOL_CALL_END, index):
+            return index + len(JSON_TOOL_CALL_END)
+    return None
+
+
+def parse_json_tool_call_block(block: str) -> List[FunctionToolCall]:
+    """Parse one ``<tool_call>{json}</tool_call>`` block into function calls.
+
+    Accepts a single object or a list of objects, each with ``name`` and
+    ``arguments`` (or ``parameters``); ``arguments`` may itself be a JSON string.
+    Returns an empty list when the block isn't valid JSON of that shape.
+    """
+    inner = block.strip()
+    if inner.startswith(JSON_TOOL_CALL_ENTER):
+        inner = inner[len(JSON_TOOL_CALL_ENTER) :]
+    if inner.endswith(JSON_TOOL_CALL_END):
+        inner = inner[: -len(JSON_TOOL_CALL_END)]
+    try:
+        payload = json.loads(inner.strip())
+    except json.JSONDecodeError:
+        logger.warning("Ignoring malformed <tool_call> block: %s", transcript_for_log(block[:200]))
+        return []
+    items = payload if isinstance(payload, list) else [payload]
+    calls: List[FunctionToolCall] = []
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+            continue
+        args = item.get("arguments", item.get("parameters", {}))
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except json.JSONDecodeError:
+                continue
+        if not isinstance(args, dict):
+            continue
+        calls.append(
+            FunctionToolCall(function_name=item["name"], parameters=args, original_string=block, json_call=True)
+        )
+    return calls
 
 
 def parse_function_call(function_string: str, pattern_to_match: list[str] = []) -> List[FunctionToolCall]:
@@ -265,24 +370,6 @@ def parse_function_call(function_string: str, pattern_to_match: list[str] = []) 
         )
 
     return _parse_function_exprs(expressions, pattern_to_match)
-
-
-def parse_multiple_functions(function_strings: List[str]) -> List[FunctionToolCall]:
-    """Parse multiple function call strings.
-
-    Args:
-        function_strings: List of function call strings.
-
-    Returns:
-        List of FunctionToolCall objects.
-    """
-    results: List[FunctionToolCall] = []
-    for func_str in function_strings:
-        try:
-            results.extend(parse_function_call(func_str))
-        except Exception:
-            continue
-    return results
 
 
 def extract_function_calls_from_text(text: str, block_regex: str = ".*") -> Tuple[str, List[FunctionToolCall]]:

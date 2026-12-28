@@ -37,7 +37,6 @@ class FunASRNanoSTTHandlerArguments:
     fun_asr_nano_stt_gen_hotword_file: Optional[str] = field(
         default=None,
         metadata={
-            "help": "Path to a hotword file for model-level boosting. One term per line; "
-            "'#' lines are comments."
+            "help": "Path to a hotword file for model-level boosting. One term per line; '#' lines are comments."
         },
     )

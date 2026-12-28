@@ -1,7 +1,9 @@
 from queue import Queue
 from threading import Event, Thread
+from types import SimpleNamespace
 
 import pytest
+from openai.types.realtime import RealtimeSessionCreateRequest
 from openai.types.realtime.realtime_response_create_params import RealtimeResponseCreateParams
 from openai.types.responses import ResponseFunctionToolCall
 from pydantic import ValidationError
@@ -10,6 +12,7 @@ from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
 from speech_to_speech.baseHandler import BaseHandler
 from speech_to_speech.LLM.chat import Chat
 from speech_to_speech.LLM.lm_output_processor import LMOutputProcessor
+from speech_to_speech.pipeline import language_detection
 from speech_to_speech.pipeline.cancel_scope import CancelScope
 from speech_to_speech.pipeline.events import (
     AssistantOutputEvent,
@@ -33,6 +36,7 @@ from speech_to_speech.pipeline.messages import (
     TTSInput,
 )
 from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
+from tests.turns import reopen
 
 
 def _processor(tracker: SpeculativeTurnTracker) -> LMOutputProcessor:
@@ -43,36 +47,190 @@ def _processor(tracker: SpeculativeTurnTracker) -> LMOutputProcessor:
 
 def _tracked_processor(revision: int = 0) -> tuple[SpeculativeTurnTracker, LMOutputProcessor]:
     tracker = SpeculativeTurnTracker()
-    tracker.observe("turn_1", revision)
+    tracker.start_turn()
+    for base_revision in range(revision):
+        reopen(tracker, revision=base_revision)
     return tracker, _processor(tracker)
 
 
-@pytest.mark.parametrize("model_cls", [LLMResponseChunk, AssistantOutputEvent])
-def test_ordered_parts_reject_inconsistent_legacy_text(model_cls):
-    with pytest.raises(ValidationError, match="text must match the ordered parts"):
-        model_cls(parts=[AssistantTextPart(text="before")], text="after")
+def _session_with_language(language: str) -> RuntimeConfig:
+    return RuntimeConfig(
+        session=RealtimeSessionCreateRequest(
+            type="realtime",
+            audio={"input": {"transcription": {"language": language}}},
+        )
+    )
+
+
+def _spoken_tts_input(processor: LMOutputProcessor, config: RuntimeConfig, text: str) -> TTSInput:
+    outputs = list(
+        processor.process(
+            LLMResponseChunk(
+                text=text,
+                language_code="es",
+                runtime_config=config,
+                turn_id="turn_1",
+                turn_revision=0,
+            )
+        )
+    )
+    return next(item for item in outputs if isinstance(item, TTSInput))
+
+
+def test_auto_tts_language_uses_assistant_text_instead_of_stt_language():
+    _, processor = _tracked_processor()
+    config = _session_with_language("auto")
+
+    tts_input = _spoken_tts_input(processor, config, "I can help you find the train station in London.")
+
+    assert tts_input.tts_language_code == "en"
+
+
+def test_short_auto_reply_uses_prior_assistant_language_only_in_same_session():
+    _, processor = _tracked_processor()
+    config = _session_with_language("auto")
+
+    first = _spoken_tts_input(processor, config, "Sure.")
+    assert first.tts_language_code is None
+    list(processor.process(EndOfResponse(turn_id="turn_1", turn_revision=0)))
+    longer = _spoken_tts_input(processor, config, "I can help you find the train station in London.")
+    assert longer.tts_language_code == "en"
+    list(processor.process(EndOfResponse(turn_id="turn_1", turn_revision=0)))
+    later = _spoken_tts_input(processor, config, "Sure.")
+
+    assert later.tts_language_code == "en"
+
+    list(processor.process(EndOfResponse(turn_id="turn_1", turn_revision=0)))
+    new_session = _session_with_language("auto")
+    assert _spoken_tts_input(processor, new_session, "Sure.").tts_language_code is None
+
+
+def test_failed_auto_response_does_not_become_short_reply_fallback():
+    _, processor = _tracked_processor()
+    config = _session_with_language("auto")
+
+    assert (
+        _spoken_tts_input(processor, config, "I can help you find the train station in London.").tts_language_code
+        == "en"
+    )
+    list(processor.process(EndOfResponse(turn_id="turn_1", turn_revision=0, error="generation failed")))
+
+    assert config.last_assistant_language is None
+    assert _spoken_tts_input(processor, config, "Sure.").tts_language_code is None
+
+
+def test_later_assistant_part_seeds_future_auto_fallback_without_changing_current_voice():
+    _, processor = _tracked_processor()
+    config = _session_with_language("auto")
+
+    first = _spoken_tts_input(processor, config, "Sure.")
+    assert first.tts_language_code is None
+    later = _spoken_tts_input(processor, config, "I can help you find the train station in London.")
+    assert later.tts_language_code is None
+
+    list(processor.process(EndOfResponse(turn_id="turn_1", turn_revision=0)))
+
+    assert config.last_assistant_language == "en"
+    assert _spoken_tts_input(processor, config, "Okay.").tts_language_code == "en"
+
+
+def test_short_streamed_parts_combine_for_future_auto_fallback():
+    _, processor = _tracked_processor()
+    config = _session_with_language("auto")
+
+    first = _spoken_tts_input(processor, config, "I can help you")
+    assert first.tts_language_code is None
+    second = _spoken_tts_input(processor, config, "find the station.")
+    assert second.tts_language_code is None
+
+    list(processor.process(EndOfResponse(turn_id="turn_1", turn_revision=0)))
+
+    assert config.last_assistant_language == "en"
+    assert _spoken_tts_input(processor, config, "Sure.").tts_language_code == "en"
+
+
+def test_explicit_tts_language_overrides_assistant_detection():
+    _, processor = _tracked_processor()
+    config = _session_with_language("es")
+
+    tts_input = _spoken_tts_input(processor, config, "I can help you find the train station in London.")
+
+    assert tts_input.tts_language_code == "es"
+
+
+def _detecting_processor() -> LMOutputProcessor:
+    _, processor = _tracked_processor()
+    processor.detect_llm_output_language = True
+    return processor
+
+
+@pytest.mark.parametrize(
+    ("selected", "text", "expected"),
+    [
+        ("en", "Puedo ayudarte a encontrar la estación de tren más cercana.", "es"),
+        ("es", "I can help you find the train station in London.", "en"),
+    ],
+)
+def test_detected_assistant_language_overrides_named_selection_for_tts_only(selected, text, expected):
+    processor = _detecting_processor()
+    config = _session_with_language(selected)
+
+    tts_input = _spoken_tts_input(processor, config, text)
+
+    assert tts_input.tts_language_code == expected
+    assert tts_input.selected_language == selected
+    assert config.selected_language == selected  # STT reads this per-session selection.
+
+
+def test_short_first_batch_keeps_selection_for_the_whole_response():
+    processor = _detecting_processor()
+    config = _session_with_language("en")
+
+    first = _spoken_tts_input(processor, config, "Sí.")
+    later = _spoken_tts_input(processor, config, "Puedo ayudarte a encontrar la estación de tren más cercana.")
+    list(processor.process(EndOfResponse(turn_id="turn_1", turn_revision=0)))
+    next_response = _spoken_tts_input(processor, config, "Claro, la estación está a dos calles de aquí.")
+
+    assert [first.tts_language_code, later.tts_language_code] == ["en", "en"]
+    assert next_response.tts_language_code == "es"
+
+
+def test_confident_first_batch_keeps_detected_language_for_the_whole_response():
+    processor = _detecting_processor()
+    config = _session_with_language("en")
+
+    first = _spoken_tts_input(processor, config, "Puedo ayudarte a encontrar la estación de tren más cercana.")
+    later = _spoken_tts_input(processor, config, "I can also help you find the train station in London.")
+
+    assert [first.tts_language_code, later.tts_language_code] == ["es", "es"]
+
+
+def test_detected_language_choices_stay_isolated_between_concurrent_sessions():
+    first_processor, second_processor = _detecting_processor(), _detecting_processor()
+    first_config, second_config = _session_with_language("en"), _session_with_language("fr")
+
+    first = _spoken_tts_input(first_processor, first_config, "Puedo ayudarte a encontrar la estación de tren.")
+    second = _spoken_tts_input(second_processor, second_config, "Sure.")
+    first_later = _spoken_tts_input(first_processor, first_config, "Sure.")
+    second_later = _spoken_tts_input(second_processor, second_config, "I can help you find the train station.")
+
+    assert [first.tts_language_code, first_later.tts_language_code] == ["es", "es"]
+    assert [second.tts_language_code, second_later.tts_language_code] == ["fr", "fr"]
+    assert [first_config.selected_language, second_config.selected_language] == ["en", "fr"]
 
 
 @pytest.mark.parametrize("model_cls", [LLMResponseChunk, AssistantOutputEvent])
-def test_ordered_parts_reject_inconsistent_legacy_tools(model_cls):
-    tool = ResponseFunctionToolCall(type="function_call", call_id="call_1", name="tool", arguments="{}")
-
-    with pytest.raises(ValidationError, match="tools must match the ordered parts"):
-        model_cls(parts=[AssistantTextPart(text="before")], tools=[tool])
-
-
-@pytest.mark.parametrize("model_cls", [LLMResponseChunk, AssistantOutputEvent])
-def test_explicit_empty_ordered_parts_reject_legacy_text(model_cls):
-    with pytest.raises(ValidationError, match="text must match the ordered parts"):
-        model_cls(parts=[], text="legacy")
-
-
-@pytest.mark.parametrize("model_cls", [LLMResponseChunk, AssistantOutputEvent])
-def test_explicit_empty_ordered_parts_reject_legacy_tools(model_cls):
-    tool = ResponseFunctionToolCall(type="function_call", call_id="call_1", name="tool", arguments="{}")
-
-    with pytest.raises(ValidationError, match="tools must match the ordered parts"):
-        model_cls(parts=[], tools=[tool])
+@pytest.mark.parametrize("parts", [[], [AssistantTextPart(text="before")]])
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("text", "after"),
+        ("tools", [ResponseFunctionToolCall(type="function_call", call_id="call_1", name="tool", arguments="{}")]),
+    ],
+)
+def test_explicit_parts_reject_conflicting_legacy_fields(model_cls, parts, field, value):
+    with pytest.raises(ValidationError, match=f"{field} must match the ordered parts"):
+        model_cls(parts=parts, **{field: value})
 
 
 @pytest.mark.parametrize("model_cls", [LLMResponseChunk, AssistantOutputEvent])
@@ -114,7 +272,9 @@ def test_ordered_parts_allow_consistent_model_dump_round_trip(model_cls):
         ]
     )
 
-    restored = model_cls.model_validate(original.model_dump())
+    # SDK models with aliased fields, like the tool call's ``async``, only
+    # validate back from a dump made by alias.
+    restored = model_cls.model_validate(original.model_dump(by_alias=True))
 
     assert restored.parts == original.parts
     assert restored.text == "before"
@@ -158,7 +318,7 @@ def test_latest_end_of_response_follows_ordered_done_event():
 
 def test_generation_done_side_channel_does_not_wait_for_tts_delivery():
     tracker = SpeculativeTurnTracker()
-    tracker.observe("turn_1", 0)
+    tracker.start_turn()
     side_events = Queue()
     processor = LMOutputProcessor.__new__(LMOutputProcessor)
     processor.setup(speculative_turns=tracker, text_output_queue=side_events)
@@ -173,7 +333,11 @@ def test_generation_done_side_channel_does_not_wait_for_tts_delivery():
                 turn_revision=0,
             )
         ),
-        *processor.process(EndOfResponse(response_key="response_1", turn_id="turn_1", turn_revision=0)),
+        *processor.process(
+            EndOfResponse(
+                response_key="response_1", turn_id="turn_1", turn_revision=0, input_tool_call_ids=["call_previous"]
+            )
+        ),
     ]
 
     tool_ready = side_events.get_nowait()
@@ -194,6 +358,9 @@ def test_generation_done_side_channel_does_not_wait_for_tts_delivery():
         EndOfResponse,
     ]
     assert [item.output_sequence for item in ordered if isinstance(item, AssistantOutputEvent)] == [0, 1]
+    ordered_done = next(item for item in ordered if isinstance(item, AssistantResponseDoneEvent))
+    assert ordered_done.response_key == "response_1"
+    assert ordered_done.input_tool_call_ids == ["call_previous"]
 
 
 def test_unclaimed_prefetch_emits_tool_ready_side_channel_before_tts_delivery():
@@ -243,7 +410,7 @@ def test_failed_response_event_precedes_terminal_and_keeps_identity():
 
 def test_token_usage_stays_on_ordered_response_path():
     tracker = SpeculativeTurnTracker()
-    tracker.observe("turn_1", 0)
+    tracker.start_turn()
     processor = _processor(tracker)
 
     outputs = [
@@ -306,6 +473,119 @@ def test_text_event_precedes_optional_tts_input(modalities, text, expect_tts):
     assert outputs[0].text == text
     assert outputs[0].cancel_generation == 7
     assert [isinstance(output, TTSInput) for output in outputs] == [False, *([True] if expect_tts else [])]
+
+
+def test_llm_output_language_flag_warms_detector_and_routes_detected_code(monkeypatch):
+    seen = []
+
+    class Detector:
+        def compute_language_confidence_values(self, text):
+            seen.append(text)
+            return [
+                SimpleNamespace(language=SimpleNamespace(iso_code_639_1=SimpleNamespace(name="FR")), value=0.9),
+                SimpleNamespace(language=SimpleNamespace(iso_code_639_1=SimpleNamespace(name="EN")), value=0.1),
+            ]
+
+    detector = Detector()
+    monkeypatch.setattr(language_detection, "warm_language_detector", lambda: detector)
+    processor = LMOutputProcessor.__new__(LMOutputProcessor)
+    processor.setup(detect_llm_output_language=True)
+
+    assert processor._language_detector is detector
+    outputs = list(
+        processor.process(LLMResponseChunk(text="Bonjour, je peux vous aider aujourd'hui.", language_code="en"))
+    )
+
+    assert seen == ["Bonjour, je peux vous aider aujourd'hui."]
+    assert next(item for item in outputs if isinstance(item, TTSInput)).language_code == "fr"
+
+
+def test_llm_output_language_falls_back_on_short_text_and_resets_per_response(monkeypatch):
+    class Detector:
+        def compute_language_confidence_values(self, text):
+            return [
+                SimpleNamespace(language=SimpleNamespace(iso_code_639_1=SimpleNamespace(name="FR")), value=0.9),
+                SimpleNamespace(language=SimpleNamespace(iso_code_639_1=SimpleNamespace(name="EN")), value=0.1),
+            ]
+
+    monkeypatch.setattr(language_detection, "warm_language_detector", Detector)
+    processor = LMOutputProcessor.__new__(LMOutputProcessor)
+    processor.setup(detect_llm_output_language=True)
+
+    def code(text):
+        outputs = list(processor.process(LLMResponseChunk(text=text, language_code="en")))
+        return next(item for item in outputs if isinstance(item, TTSInput)).language_code
+
+    assert code("Oui.") is None
+    assert code("Bonjour, je peux vous aider aujourd'hui.") == "fr"
+    assert code("Merci.") == "fr"
+    list(processor.process(EndOfResponse()))
+    assert code("Oui.") is None
+
+
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [(None, "en"), (RuntimeConfig(), "en"), (_session_with_language("de"), "de")],
+    ids=["local", "unset", "named"],
+)
+def test_llm_output_language_disabled_keeps_input_language_without_warming(monkeypatch, config, expected):
+    monkeypatch.setattr(
+        language_detection,
+        "warm_language_detector",
+        lambda: pytest.fail("unexpected detector warmup"),
+    )
+    processor = LMOutputProcessor.__new__(LMOutputProcessor)
+    processor.setup()
+
+    outputs = list(
+        processor.process(
+            LLMResponseChunk(text="Bonjour, je peux vous aider aujourd'hui.", language_code="en", runtime_config=config)
+        )
+    )
+    tts = next(item for item in outputs if isinstance(item, TTSInput))
+    assert tts.language_code == "en"
+    assert tts.tts_language_code == expected
+
+
+def test_detection_uses_captured_language_when_session_switches_to_auto(monkeypatch):
+    processor = LMOutputProcessor.__new__(LMOutputProcessor)
+    processor.setup()
+    config = _session_with_language("auto")
+    monkeypatch.setattr(processor, "_observe_assistant_language", lambda text: pytest.fail("unexpected detection"))
+
+    chunk = LLMResponseChunk(
+        text="This response was created before Auto was selected.", runtime_config=config, selected_language=None
+    )
+    outputs = list(processor.process(chunk))
+
+    assert next(item for item in outputs if isinstance(item, TTSInput)).selected_language is None
+
+
+def test_ambiguous_assistant_chunk_does_not_force_a_tts_language():
+    if not language_detection.LINGUA_AVAILABLE:
+        pytest.skip("lingua-language-detector is not installed")
+
+    processor = LMOutputProcessor.__new__(LMOutputProcessor)
+    processor.setup(detect_llm_output_language=True)
+    outputs = list(processor.process(LLMResponseChunk(text="100 times 100000 is 10,000,000.", language_code="en")))
+
+    assert next(item for item in outputs if isinstance(item, TTSInput)).language_code is None
+
+
+def test_llm_output_language_detection_failure_preserves_tts_input(monkeypatch):
+    class FailingDetector:
+        def compute_language_confidence_values(self, text):
+            raise RuntimeError("detector failed")
+
+    monkeypatch.setattr(language_detection, "warm_language_detector", FailingDetector)
+    processor = LMOutputProcessor.__new__(LMOutputProcessor)
+    processor.setup(detect_llm_output_language=True)
+
+    outputs = list(
+        processor.process(LLMResponseChunk(text="Bonjour, je peux vous aider aujourd'hui.", language_code="en"))
+    )
+
+    assert next(item for item in outputs if isinstance(item, TTSInput)).language_code is None
 
 
 def test_ordered_parts_and_tts_inputs_share_one_queue():
@@ -396,7 +676,8 @@ def test_prefetch_transaction_does_not_gate_lm_worker():
     assert queue_out.get_nowait() == PIPELINE_END
 
 
-def test_discarded_prefetch_releases_tts_worker_without_synthesis():
+@pytest.mark.parametrize("claimed", [False, True], ids=["discarded", "claimed"])
+def test_prefetch_releases_tts_worker(claimed):
     class RecordingTTSHandler(BaseHandler):
         def process(self, item):
             yield item.text.encode()
@@ -410,36 +691,16 @@ def test_discarded_prefetch_releases_tts_worker_without_synthesis():
 
     Event().wait(0.1)
     assert queue_out.empty()
-    transaction.discard()
-    queue_in.put(TTSInput(text="fresh"))
+    if claimed:
+        assert transaction.claim()
+    else:
+        transaction.discard()
+        queue_in.put(TTSInput(text="fresh"))
     queue_in.put(PIPELINE_END)
     worker.join(timeout=1.0)
 
     assert not worker.is_alive()
-    assert queue_out.get_nowait() == b"fresh"
-    assert queue_out.get_nowait() == PIPELINE_END
-
-
-def test_claimed_prefetch_releases_tts_worker_for_synthesis():
-    class RecordingTTSHandler(BaseHandler):
-        def process(self, item):
-            yield item.text.encode()
-
-    queue_in, queue_out = Queue(), Queue()
-    handler = RecordingTTSHandler(Event(), queue_in, queue_out)
-    transaction = ResponsePrefetchTransaction()
-    queue_in.put(TTSInput(text="hidden", prefetch_transaction=transaction))
-    worker = Thread(target=handler.run)
-    worker.start()
-
-    Event().wait(0.1)
-    assert queue_out.empty()
-    assert transaction.claim()
-    queue_in.put(PIPELINE_END)
-    worker.join(timeout=1.0)
-
-    assert not worker.is_alive()
-    assert queue_out.get_nowait() == b"hidden"
+    assert queue_out.get_nowait() == (b"hidden" if claimed else b"fresh")
     assert queue_out.get_nowait() == PIPELINE_END
 
 
@@ -518,13 +779,110 @@ def test_pending_reopen_holds_output_until_cancelled():
 def test_reopen_grace_holds_output_until_elapsed():
     tracker, processor = _tracked_processor()
     tracker.start_reopen_grace("turn_1", 0, grace_s=0.08)
-    done, outputs, thread = _process_in_thread(processor)
+    done = Event()
+    outputs = []
+
+    def run_processor():
+        outputs.extend(
+            processor.process(
+                LLMResponseChunk(
+                    text="hello",
+                    turn_id="turn_1",
+                    turn_revision=0,
+                    response=RealtimeResponseCreateParams(output_modalities=["text"]),
+                )
+            )
+        )
+        done.set()
+
+    thread = Thread(target=run_processor)
+    thread.start()
 
     assert not done.wait(0.02)
     assert done.wait(1.0)
     thread.join(timeout=1.0)
 
+    assert [type(output) for output in outputs] == [AssistantOutputEvent]
+
+
+def test_reopen_grace_forwards_spoken_audio_to_tts_speculatively():
+    tracker, processor = _tracked_processor()
+    tracker.start_reopen_grace("turn_1", 0, grace_s=0.12)
+    done, outputs, thread = _process_in_thread(processor)
+
+    # Spoken text flows immediately to TTS during reopen grace so synthesis can
+    # overlap while first-audio commit/emission waits in TTS/router.
+    assert done.wait(0.05)
+    thread.join(timeout=1.0)
+
     assert [type(output) for output in outputs] == [AssistantOutputEvent, TTSInput]
+    assert not tracker.is_committed("turn_1", 0)
+
+    # EndOfResponse still holds until reopen grace elapses.
+    end_done = Event()
+    end_outputs = []
+
+    def run_end():
+        end_outputs.extend(processor.process(EndOfResponse(turn_id="turn_1", turn_revision=0)))
+        end_done.set()
+
+    end_thread = Thread(target=run_end)
+    end_thread.start()
+    assert not end_done.wait(0.03)
+    assert end_done.wait(1.0)
+    end_thread.join(timeout=1.0)
+    assert [type(output) for output in end_outputs] == [AssistantResponseDoneEvent, EndOfResponse]
+
+
+def test_reopen_grace_holds_tool_calls_even_when_mixed_with_spoken_audio():
+    tracker = SpeculativeTurnTracker()
+    tracker.start_turn()
+    side_events: Queue = Queue()
+    processor = LMOutputProcessor.__new__(LMOutputProcessor)
+    processor.setup(speculative_turns=tracker, text_output_queue=side_events)
+    tracker.start_reopen_grace("turn_1", 0, grace_s=0.1)
+
+    tool = ResponseFunctionToolCall(type="function_call", call_id="call_1", name="lookup", arguments="{}")
+    chunk = LLMResponseChunk(
+        parts=[AssistantTextPart(text="Let me check."), AssistantToolCallPart(tool=tool)],
+        turn_id="turn_1",
+        turn_revision=0,
+    )
+    done = Event()
+    outputs = []
+
+    def run_processor():
+        outputs.extend(processor.process(chunk))
+        done.set()
+
+    thread = Thread(target=run_processor)
+    thread.start()
+
+    # Tool-call side event must NEVER leak before reopen grace expires.
+    assert not done.wait(0.03)
+    assert side_events.empty()
+    assert done.wait(1.0)
+    thread.join(timeout=1.0)
+
+    assert isinstance(side_events.get_nowait(), AssistantToolCallReadyEvent)
+    assert [type(output) for output in outputs] == [AssistantOutputEvent, TTSInput, AssistantOutputEvent]
+
+
+def test_reopen_grace_end_of_response_after_audio_does_not_charge_hold_observer():
+    tracker, processor = _tracked_processor()
+    observed: list[tuple[str, int, float, float]] = []
+    tracker.wait_observer = lambda tid, rev, start, end: observed.append((tid, rev, start, end))
+    tracker.start_reopen_grace("turn_1", 0, grace_s=0.06)
+
+    outputs = list(processor.process(LLMResponseChunk(text="hello", turn_id="turn_1", turn_revision=0)))
+    assert [type(output) for output in outputs] == [AssistantOutputEvent, TTSInput]
+    assert observed == []
+
+    # EndOfResponse still waits for grace, but does not pollute hold_s while
+    # TTS owns the audio critical path.
+    end_outputs = list(processor.process(EndOfResponse(turn_id="turn_1", turn_revision=0)))
+    assert [type(output) for output in end_outputs] == [AssistantResponseDoneEvent, EndOfResponse]
+    assert observed == []
 
 
 def test_confirmed_reopen_drops_held_output():
@@ -538,3 +896,45 @@ def test_confirmed_reopen_drops_held_output():
     thread.join(timeout=1.0)
 
     assert outputs == []
+
+
+@pytest.mark.parametrize("abort", ["cancel", "stop"])
+def test_reopen_grace_end_of_response_aborts_without_mutating_language(abort):
+    tracker, scope, stop_event = SpeculativeTurnTracker(), CancelScope(), Event()
+    tracker.start_turn()
+    tracker.start_reopen_grace("turn_1", 0, grace_s=0.5)
+    processor = LMOutputProcessor.__new__(LMOutputProcessor)
+    processor.stop_event = stop_event
+    processor.setup(speculative_turns=tracker, cancel_scope=scope)
+    config = _session_with_language("auto")
+    gen = scope.generation
+
+    list(
+        processor.process(
+            LLMResponseChunk(
+                text="I can help you find the train station in London.",
+                runtime_config=config,
+                response_key="resp_1",
+                turn_id="turn_1",
+                turn_revision=0,
+                cancel_generation=gen,
+            )
+        )
+    )
+    end = EndOfResponse(response_key="resp_1", turn_id="turn_1", turn_revision=0, cancel_generation=gen)
+    done, outputs = Event(), []
+    thread = Thread(target=lambda: (outputs.extend(processor.process(end)), done.set()))
+    thread.start()
+    try:
+        assert not done.wait(0.03)
+        scope.cancel() if abort == "cancel" else stop_event.set()
+        assert done.wait(0.2)
+    finally:
+        thread.join(timeout=1.0)
+
+    assert config.last_assistant_language is None
+    if abort == "stop":
+        assert outputs == []
+    else:
+        assert len(outputs) == 1 and isinstance(outputs[0], EndOfResponse)
+        assert outputs[0].cleanup_only is True and outputs[0].response_key == "resp_1"
