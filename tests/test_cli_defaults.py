@@ -49,7 +49,7 @@ def test_release_defaults_match_responses_api_parakeet_qwen3_profile():
     assert responses_api_args.responses_api_reasoning_effort == "none"
     assert responses_api_args.responses_api_audio_content_type == "input_audio"
     assert responses_api_args.responses_api_audio_history_turns == 1
-    assert qwen3_args.qwen3_tts_model_name == "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
+    assert qwen3_args.qwen3_tts_model_name == "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
     assert qwen3_args.qwen3_tts_speaker == "Aiden"
     assert qwen3_args.qwen3_tts_language == "auto"
     assert qwen3_args.qwen3_tts_backend == "ggml"
@@ -61,7 +61,7 @@ def test_release_defaults_match_responses_api_parakeet_qwen3_profile():
     assert qwen3_args.qwen3_tts_gguf_talker_path is None
     assert qwen3_args.qwen3_tts_gguf_codec_path is None
     assert qwen3_args.qwen3_tts_ref_cache_dir is None
-    assert qwen3_args.qwen3_tts_mlx_quantization == "6bit"
+    assert qwen3_args.qwen3_tts_mlx_quantization == "4bit"
 
 
 def test_voiceprint_defaults_remain_opt_in():

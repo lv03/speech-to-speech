@@ -46,8 +46,8 @@ from speech_to_speech.utils.model_registry import canonical_device, get_shared_m
 logger = logging.getLogger(__name__)
 console = Console()
 
-DEFAULT_MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
-DEFAULT_MLX_MODEL = "mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-6bit"
+DEFAULT_MODEL = "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
+DEFAULT_MLX_MODEL = "mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-4bit"
 DEFAULT_REF_TEXT = "I'm confused why some people have super short timelines, yet at the same time are bullish on scaling up reinforcement learning atop LLMs. If we're actually close to a human-like learner, then this whole approach of training on verifiable outcomes."
 DEFAULT_FASTER_STREAMING_CHUNK_SIZE = 8
 DEFAULT_MLX_STREAMING_CHUNK_SIZE = 4
@@ -469,13 +469,13 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
             return self._apply_mlx_quantization_suffix(DEFAULT_MLX_MODEL)
         if model_name.startswith("mlx-community/"):
             if self.mlx_quantization is None and self._model_name_quantization_suffix(model_name) is None:
-                return f"{model_name}-6bit"
+                return f"{model_name}-4bit"
             return self._apply_mlx_quantization_suffix(model_name)
         if model_name.startswith("Qwen/"):
             mapped = model_name.replace("Qwen/", "mlx-community/", 1)
             if self._model_name_quantization_suffix(mapped) is None:
                 if self.mlx_quantization is None:
-                    return f"{mapped}-6bit"
+                    return f"{mapped}-4bit"
                 mapped = f"{mapped}-bf16"
             return self._apply_mlx_quantization_suffix(mapped)
         return model_name

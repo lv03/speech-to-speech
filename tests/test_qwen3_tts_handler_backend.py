@@ -49,7 +49,7 @@ def test_setup_uses_mlx_backend_on_darwin_and_maps_qwen_repo_ids(monkeypatch):
     assert handler.device == "mps"
     assert handler.dtype is None
     assert handler.streaming_chunk_size == 4
-    assert recorded["model_name"] == "mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-6bit"
+    assert recorded["model_name"] == "mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-4bit"
 
 
 @pytest.mark.parametrize("quantization", ["4bit", "6bit", "8bit"])
@@ -257,7 +257,7 @@ def test_setup_defaults_to_custom_voice_profile_off_darwin(monkeypatch):
 
     assert handler.backend == "faster_qwen3_tts"
     assert handler.faster_backend == "ggml"
-    assert recorded["model_name"] == "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
+    assert recorded["model_name"] == "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
     assert recorded["backend"] == "ggml"
     assert handler.ref_audio is None
     assert handler.speaker == "Aiden"

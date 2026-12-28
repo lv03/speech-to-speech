@@ -124,7 +124,7 @@ def _validate_package_defaults() -> None:
     assert responses_api_args.model_name == "gpt-5.6-terra"
     assert responses_api_args.responses_api_stream is True
     assert responses_api_args.responses_api_reasoning_effort == "none"
-    assert qwen3_args.qwen3_tts_model_name == "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
+    assert qwen3_args.qwen3_tts_model_name == "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
     assert qwen3_args.qwen3_tts_speaker == "Aiden"
     assert qwen3_args.qwen3_tts_language == "auto"
     assert qwen3_args.qwen3_tts_backend == "ggml"
@@ -136,7 +136,7 @@ def _validate_package_defaults() -> None:
     assert qwen3_args.qwen3_tts_gguf_talker_path is None
     assert qwen3_args.qwen3_tts_gguf_codec_path is None
     assert qwen3_args.qwen3_tts_ref_cache_dir is None
-    assert qwen3_args.qwen3_tts_mlx_quantization == "6bit"
+    assert qwen3_args.qwen3_tts_mlx_quantization == "4bit"
     assert vad_args.thresh == 0.6
     assert vad_args.min_silence_ms == 64
     assert vad_args.min_speech_ms == 384
@@ -161,7 +161,7 @@ def _validate_empty_qwen_ref_audio_arg() -> None:
         sys.argv = original_argv
 
     assert qwen3_config["ref_audio"] == ""
-    assert qwen3_config["model_name"] == "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
+    assert qwen3_config["model_name"] == "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
     assert qwen3_config["speaker"] == "Aiden"
 
 

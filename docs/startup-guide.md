@@ -79,7 +79,7 @@ speech-to-speech serve --stt fun-asr-nano \
 
 | `--tts` | 模型 | 平台 | 需额外装 | 备注 |
 |---|---|---|---|---|
-| `qwen3` | `Qwen3-TTS-12Hz-1.7B-CustomVoice`（MPS 走 `mlx-community/...-6bit`） | 全平台 | 无 | 默认；支持 CustomVoice/VoiceDesign/克隆 |
+| `qwen3` | `Qwen3-TTS-12Hz-0.6B-CustomVoice`（MPS 走 `mlx-community/...-4bit`） | 全平台 | 无 | 默认；支持 CustomVoice/VoiceDesign/克隆 |
 | `openai` | 远程 OpenAI 兼容端点（`/v1/audio/speech`） | 全平台 | 无 | 默认 196ms 播放缓冲；见 [openai-compatible-tts.md](openai-compatible-tts.md) |
 | `kokoro` | `Kokoro-82M` | CUDA/CPU/MPS | `[kokoro]`(非 Mac) | 轻量 |
 | `pocket` | Pocket TTS | CPU/CUDA | `[pocket]` | 轻量 |

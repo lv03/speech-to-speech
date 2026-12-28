@@ -5,9 +5,9 @@ from typing import Literal, Optional
 @dataclass
 class Qwen3TTSHandlerArguments:
     qwen3_tts_model_name: str = field(
-        default="Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+        default="Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice",
         metadata={
-            "help": "The Qwen3-TTS model to use (HuggingFace Hub ID or local path). Default is 'Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice'. On Apple Silicon, Qwen/* model IDs are auto-mapped to the corresponding mlx-community/* model when possible, defaulting to the 6bit MLX variant unless the model name already pins a specific suffix."
+            "help": "The Qwen3-TTS model to use (HuggingFace Hub ID or local path). Default is 'Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice'. On Apple Silicon, Qwen/* model IDs are auto-mapped to the corresponding mlx-community/* model when possible, defaulting to the 4bit MLX variant unless the model name already pins a specific suffix."
         },
     )
     qwen3_tts_device: str = field(
@@ -107,9 +107,9 @@ class Qwen3TTSHandlerArguments:
         },
     )
     qwen3_tts_mlx_quantization: Optional[str] = field(
-        default="6bit",
+        default="4bit",
         metadata={
-            "help": "Optional MLX quantization override on Apple Silicon. Supported values: 'bf16', '4bit', '6bit', '8bit'. Default is '6bit'."
+            "help": "Optional MLX quantization override on Apple Silicon. Supported values: 'bf16', '4bit', '6bit', '8bit'. Default is '4bit'."
         },
     )
     qwen3_tts_mlx_prefer_local: bool = field(
