@@ -13,6 +13,7 @@ Change `--tts` to pick another synthesizer, installing its extra where needed; t
 Runtime-supported values in `s2s_pipeline.py`:
 
 - `chatTTS` → `chatTTS_handler.py`
+- `chibi-tts-zh` → `chibi_tts_zh_handler.py`
 - `facebookMMS` → `facebookmms_handler.py`
 - `pocket` → `pocket_tts_handler.py`
 - `phonon` → `phonon_tts_handler.py`
@@ -384,6 +385,46 @@ speech-to-speech serve \
 
 > [!WARNING]
 > Irodori-TTS code and weights are MIT, with [ethical restrictions](https://huggingface.co/Aratako/Irodori-TTS-v4.1-Small-MF) in the model card. Clone a voice only with the speaker's consent; do not use it for impersonation or to mislead.
+
+### 12) Chibi TTS ZH (`--tts chibi-tts-zh`)
+
+Primary args prefix: `--chibi_tts_zh_*`
+
+This backend runs the local, user-trained `chibi-tts-zh` GGG v9 Mandarin
+student and its matching `chibi-yomi-zh` compact reader. Point
+`--chibi_tts_zh_root` (or `CHIBI_TTS_ZH_ROOT`) at the checkout containing
+`checkpoints/ggg-v9/model` and `datasets/ggg-v9/yomi`:
+
+```bash
+pip install "speech-to-speech[chibi-tts-zh]"
+speech-to-speech serve \
+  --tts chibi-tts-zh \
+  --chibi_tts_zh_root /path/to/chibi-tts-zh
+```
+
+- The frozen GGG v9 inference path runs in the main pipeline process and shares
+  its PyTorch runtime; it does not start a second Python/PyTorch worker. The
+  checkout's `src` directories are added automatically, so only the lightweight
+  `chibi-tts-zh` extra (`safetensors`) is required. The compact runtime uses a
+  built-in tone-conversion shim and does not load the large `pypinyin`, G2PW or
+  full training frontend dependencies.
+- `--chibi_tts_zh_device` defaults to `cpu` and also accepts `auto`, `mps`, or
+  `cuda` when the main pipeline's Torch build supports it.
+- The checkpoint is validated and loaded once per process, then shared by
+  multiple pipelines through the model registry. It skips eager warmup so idle
+  memory stays lower; the first synthesis pays the small one-time inference cost.
+- `--chibi_tts_zh_speed`, `--chibi_tts_zh_pitch_shift`,
+  `--chibi_tts_zh_pitch_range`, and `--chibi_tts_zh_seed` control generation.
+- Optional Yomi guidance is available through
+  `--chibi_tts_zh_prosody_mode` (`native`, `duration`, `duration_pitch`, or
+  `yomi`), `--chibi_tts_zh_style` (`默认`, `疑问`, `撒娇`, `惊喜`, or `安慰`),
+  and `--chibi_tts_zh_prosody_strength` from `0` to `1`.
+- The student returns a complete 24 kHz mono waveform. The handler resamples it
+  to the pipeline's 16 kHz `int16` PCM in fixed blocks, so first audio follows
+  synthesis of the whole incoming text segment. It supports the single GGG
+  Mandarin voice and ignores session voice or language overrides.
+- The model card is `NOASSERTION`; review the local checkpoint and dataset terms
+  before redistributing the weights.
 
 ## Setup
 

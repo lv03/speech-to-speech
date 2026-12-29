@@ -81,6 +81,9 @@ zerogpu = [
 chattts = [
     "ChatTTS>=0.2.2",
 ]
+chibi-tts-zh = [
+    "safetensors>=0.4",
+]
 faster-whisper = [
     "faster-whisper>=1.0.3",
 ]

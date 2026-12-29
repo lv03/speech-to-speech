@@ -23,6 +23,7 @@ speech-to-speech local --stt whisper --language auto --stt_device cuda
 - `paraformer` → `STT/paraformer_handler.py`
 - `fun-asr-nano` → `STT/fun_asr_nano_handler.py`
 - `qwen3-asr` → `STT/qwen3_asr_handler.py`
+- `tinyasr` → `STT/tinyasr_handler.py`
 - `openai` → `STT/openai_compatible_handler.py`
 
 ## Language Support by Handler
@@ -295,6 +296,59 @@ speech-to-speech serve --stt qwen3-asr \
   --qwen3_asr_model_name Qwen/Qwen3-ASR-1.7B-hf \
   --qwen3_asr_revision <commit-hash>
 ```
+
+### TinyASR (`--stt tinyasr`)
+
+TinyASR is an optional native Rust recognizer with small INT4 models. The
+handler keeps the pipeline's Silero VAD + Smart Turn turn detection and sends
+each completed VAD utterance through TinyASR's full-context file API. This is
+an offline per-turn pass; live transcription windows are also transcribed as
+partials when `--enable_live_transcription` is enabled.
+
+Primary args prefix: `--tinyasr_*`
+
+- `--tinyasr_language` is the single language in the selected model file. It
+  defaults to `zh`; TinyASR does not auto-detect language.
+- `--tinyasr_model_dir` defaults to `TINYASR_MODEL_DIR` or
+  `~/.cache/speech-to-speech/tinyasr/models`. The handler resolves
+  `<language>.tzf` (or `.tzf.gz`) and `silero_vad.onnx` (or `.onnx.gz`).
+- `--tinyasr_asr_model`, `--tinyasr_vad_model`, and the optional
+  `--tinyasr_para_model` override individual files. Gzipped assets are expanded
+  once into the cache.
+- `--tinyasr_beam` defaults to `4`; use `1` for greedy decoding.
+- `--tinyasr_threads` defaults to `4`; `0` or `1` stays on the calling thread.
+- `--tinyasr_library_path` or `TINYASR_LIBRARY` points at the compiled shared
+  library. The default cache path is
+  `~/.cache/speech-to-speech/tinyasr/native/libtinyasr.dylib` on macOS,
+  `libtinyasr.so` on Linux, or `tinyasr.dll` on Windows.
+
+Build the native library and download the model files for the default cache:
+
+```bash
+git clone https://github.com/dkaraush/tinyasr.git
+cd tinyasr
+# Add "cdylib" to [lib] crate-type in Cargo.toml, then:
+cargo build --release --features c-api
+
+mkdir -p ~/.cache/speech-to-speech/tinyasr/native ~/.cache/speech-to-speech/tinyasr/models
+cp target/release/libtinyasr.dylib ~/.cache/speech-to-speech/tinyasr/native/
+cd ~/.cache/speech-to-speech/tinyasr/models
+curl -L -O https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/zh.tzf.gz
+curl -L -O https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/silero_vad.onnx.gz
+```
+
+Use `.so` instead of `.dylib` on Linux and `.dll` on Windows. The handler
+expands the `.gz` model files on first use.
+
+```bash
+speech-to-speech serve --stt tinyasr \
+  --tinyasr_language zh \
+  --tinyasr_threads 4
+```
+
+TinyASR is licensed GPL-3.0-or-later; review its
+[license](https://github.com/dkaraush/tinyasr/blob/main/LICENSE) before
+redistributing it with an application.
 
 ### Parakeet Unified
 

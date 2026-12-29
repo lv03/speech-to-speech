@@ -327,10 +327,10 @@ def check_mac_settings(module_kwargs: ModuleArguments) -> None:
             logger.warning(
                 "For macOS users, it is recommended to use mlx-lm. You can activate it by passing --llm_backend mlx-lm."
             )
-        if module_kwargs.tts not in ("pocket", "phonon", "kokoro", "omnivoice", "irodori", "qwen3"):
+        if module_kwargs.tts not in ("pocket", "phonon", "kokoro", "omnivoice", "irodori", "qwen3", "chibi-tts-zh"):
             logger.warning(
                 "For macOS users, it is recommended to use qwen3 for TTS "
-                "(pocket, phonon, kokoro, omnivoice, and irodori are also valid options)."
+                "(pocket, phonon, kokoro, omnivoice, irodori, and chibi-tts-zh are also valid options)."
             )
 
 
@@ -642,6 +642,9 @@ def _stt_session_languages(selection: BackendSelection, handler: Any) -> set[str
         return {"en"} if getattr(generation_config, "is_multilingual", None) is False else None
     if selection.name == "qwen3-asr":
         return set(modules[type(handler).__module__].SUPPORTED_LANGUAGES)
+    if selection.name == "tinyasr":
+        languages = getattr(getattr(handler, "language_capabilities", None), "languages", None)
+        return set(languages) if languages is not None else None
     if selection.name == "openai-realtime":
         configured = selection.config.get("language")
         if isinstance(configured, str) and configured.strip():
